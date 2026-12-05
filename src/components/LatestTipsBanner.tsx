@@ -53,6 +53,12 @@ export function LatestTipsBanner({ platform }: LatestTipsBannerProps) {
   const [poweredBy, setPoweredBy] = useState<string>('Loading today’s Vice Drop…');
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [expanded, setExpanded] = useState<boolean>(false);
+  const [todayShort] = useState(() =>
+    new Date().toLocaleDateString('en-US', {
+      month: 'short',
+      day: 'numeric',
+    })
+  );
 
   const loadFromServer = useCallback(
     async (
@@ -128,11 +134,6 @@ export function LatestTipsBanner({ platform }: LatestTipsBannerProps) {
     setActiveIndex(nextIdx);
     if (tips[nextIdx]) markTipSeen(tips[nextIdx].id);
   };
-
-  const todayShort = new Date().toLocaleDateString('en-US', {
-    month: 'short',
-    day: 'numeric',
-  });
 
   return (
     <section className="intel-strip-wrap" aria-label="Daily Vice Drop">
