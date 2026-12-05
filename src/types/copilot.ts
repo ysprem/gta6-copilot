@@ -3,6 +3,9 @@ export type Platform = 'PS5' | 'Xbox' | 'PC';
 export type SpoilerLevel = 'nudge' | 'walkthrough' | 'gold';
 
 export type GeminiModelId =
+  | 'openrouter/free'
+  | 'nvidia/nemotron-3.5-super-vl:free'
+  | 'google/gemma-4-31b-it:free'
   | 'gemini-4-hydrogen'
   | 'gemini-3.8-flash'
   | 'gemini-3.5-flash-lite';

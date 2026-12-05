@@ -4,6 +4,7 @@ import type { CopilotSettings, GeminiModelId } from '../types/copilot';
 interface SettingsModalProps {
   settings: CopilotSettings;
   serverKeyConfigured: boolean;
+  serverProviders: { openrouter: boolean; gemini: boolean };
   onUpdate: (partial: Partial<CopilotSettings>) => void;
   onClose: () => void;
 }
@@ -11,9 +12,17 @@ interface SettingsModalProps {
 export function SettingsModal({
   settings,
   serverKeyConfigured,
+  serverProviders,
   onUpdate,
   onClose,
 }: SettingsModalProps) {
+  const activeProvidersLabel = [
+    serverProviders.openrouter ? 'OpenRouter' : null,
+    serverProviders.gemini ? 'Gemini' : null,
+  ]
+    .filter(Boolean)
+    .join(' + ');
+
   return (
     <div
       className="modal-backdrop"
@@ -39,22 +48,35 @@ export function SettingsModal({
 
         {/* Model Picker */}
         <label style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-          <span className="field-label">Gemini Free-Tier Model</span>
+          <span className="field-label">Free-Tier AI Model</span>
           <select
             id="select-model"
             className="select-input"
             value={settings.model}
             onChange={(e) => onUpdate({ model: e.target.value as GeminiModelId })}
           >
-            <option value="gemini-4-hydrogen">
-              Gemini 4 Hydrogen (Recommended · Free Tier)
-            </option>
-            <option value="gemini-3.8-flash">
-              Gemini 3.8 Flash (Fast Free Tier)
-            </option>
-            <option value="gemini-3.5-flash-lite">
-              Gemini 3.5 Flash-Lite (Ultra-Fast Free Tier)
-            </option>
+            <optgroup label="OpenRouter Free (No Credit Card)">
+              <option value="openrouter/free">
+                OpenRouter Free Auto-Router (Vision + Text)
+              </option>
+              <option value="nvidia/nemotron-3.5-super-vl:free">
+                Nemotron 3.5 Super VL (Free Vision)
+              </option>
+              <option value="google/gemma-4-31b-it:free">
+                Gemma 4 31B Vision (Free)
+              </option>
+            </optgroup>
+            <optgroup label="Google AI Studio Free Tier">
+              <option value="gemini-4-hydrogen">
+                Gemini 4 Hydrogen (Free Tier)
+              </option>
+              <option value="gemini-3.8-flash">
+                Gemini 3.8 Flash (Free Tier)
+              </option>
+              <option value="gemini-3.5-flash-lite">
+                Gemini 3.5 Flash-Lite (Free Tier)
+              </option>
+            </optgroup>
           </select>
         </label>
 
@@ -63,25 +85,42 @@ export function SettingsModal({
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
             <span className="field-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
               <KeyRound size={13} />
-              Google AI Studio Key
+              OpenRouter or Gemini Key
             </span>
-            <a
-              href="https://aistudio.google.com/apikey"
-              target="_blank"
-              rel="noreferrer"
-              style={{
-                fontSize: '0.78rem',
-                fontWeight: 700,
-                color: 'var(--teal)',
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 4,
-                whiteSpace: 'nowrap',
-                flexShrink: 0,
-              }}
-            >
-              Get Free Key <ExternalLink size={12} />
-            </a>
+            <div style={{ display: 'flex', gap: 10, flexShrink: 0 }}>
+              <a
+                href="https://openrouter.ai/keys"
+                target="_blank"
+                rel="noreferrer"
+                style={{
+                  fontSize: '0.76rem',
+                  fontWeight: 700,
+                  color: 'var(--teal)',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 3,
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                OpenRouter <ExternalLink size={11} />
+              </a>
+              <a
+                href="https://aistudio.google.com/apikey"
+                target="_blank"
+                rel="noreferrer"
+                style={{
+                  fontSize: '0.76rem',
+                  fontWeight: 700,
+                  color: 'var(--ink-secondary)',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 3,
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                AI Studio <ExternalLink size={11} />
+              </a>
+            </div>
           </div>
           <input
             id="input-api-key"
@@ -89,8 +128,8 @@ export function SettingsModal({
             className="text-input"
             placeholder={
               serverKeyConfigured
-                ? 'Using Vercel server key (paste here to override)'
-                : 'AIza... (stored only in your browser localStorage)'
+                ? `Using Vercel server key (${activeProvidersLabel}) — paste to override`
+                : 'sk-or-v1-... (OpenRouter) or AIza... (Gemini)'
             }
             value={settings.userApiKey}
             onChange={(e) => onUpdate({ userApiKey: e.target.value })}
@@ -98,14 +137,14 @@ export function SettingsModal({
           <p style={{ fontSize: '0.78rem', color: 'var(--ink-secondary)', lineHeight: 1.45 }}>
             {serverKeyConfigured ? (
               <>
-                <strong>Server key active!</strong> Friends using this URL don’t need to enter a
-                key.
+                <strong>Server key active ({activeProvidersLabel})!</strong> Friends using this URL
+                don’t need to enter any key.
               </>
             ) : (
               <>
-                <strong>Share with friends effortlessly:</strong> In Vercel → Project Settings →
-                Environment Variables, add <code>GEMINI_API_KEY</code> and redeploy so nobody
-                needs to enter a key.
+                <strong>Zero setup for friends:</strong> In Vercel → Settings → Environment
+                Variables, add <code>OPENROUTER_API_KEY</code> (free, no card at openrouter.ai/keys)
+                or <code>GEMINI_API_KEY</code> and Redeploy.
               </>
             )}
           </p>
@@ -129,15 +168,15 @@ export function SettingsModal({
           />
         </label>
 
-        {/* Live Search Grounding Toggle */}
+        {/* Live Search Grounding Toggle (Gemini paid tier only) */}
         <label className="toggle-row" style={{ cursor: 'pointer' }}>
           <div>
             <strong style={{ fontSize: '0.9rem', display: 'block' }}>
-              Live Google Search Grounding
+              Gemini Built-In Google Search
             </strong>
             <span style={{ fontSize: '0.8rem', color: 'var(--ink-secondary)' }}>
-              Requires a billed Google AI Studio project (includes 5,000 free grounded searches/mo).
-              Leave off for $0 no-card Free Tier.
+              Optional for billed Gemini keys only. Leave off for $0 Free Tier (free live guide
+              context runs automatically on the server!).
             </span>
           </div>
           <input

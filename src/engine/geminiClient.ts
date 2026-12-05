@@ -14,7 +14,7 @@ import {
   normalizeBriefPayload,
 } from './promptBuilder';
 
-const FALLBACK_CHAIN: Record<GeminiModelId, GeminiModelId[]> = {
+const GEMINI_FALLBACK_CHAIN: Record<string, string[]> = {
   'gemini-4-hydrogen': ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite'],
   'gemini-3.8-flash': ['gemini-3.8-flash', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite'],
   'gemini-3.5-flash-lite': ['gemini-3.5-flash-lite', 'gemini-3.8-flash'],
@@ -34,11 +34,140 @@ interface GeminiRawResponse {
   error?: { message?: string; code?: number; status?: string };
 }
 
+interface OpenRouterRawResponse {
+  model?: string;
+  choices?: Array<{
+    message?: { content?: string | Array<{ type?: string; text?: string }> };
+  }>;
+  error?: { message?: string };
+}
+
+function isOpenRouterKey(key: string): boolean {
+  return key.startsWith('sk-or-');
+}
+
+function isOpenRouterModel(model: string): boolean {
+  return model.includes('/');
+}
+
+async function callOpenRouterDirect(
+  apiKey: string,
+  payload: AnalyzeRequestPayload
+): Promise<AnalyzeApiResponse> {
+  const systemInstruction = buildSystemPrompt(payload.platform, payload.spoilerLevel);
+  const userText = buildAnalyzeUserPrompt(payload);
+  const hasImages = payload.framesBase64.length > 0;
+
+  const defaults = hasImages
+    ? ['nvidia/nemotron-3.5-super-vl:free', 'google/gemma-4-31b-it:free', 'openrouter/free']
+    : ['openrouter/free', 'nvidia/nemotron-3.5-super-vl:free', 'google/gemma-4-31b-it:free'];
+
+  const chain = isOpenRouterModel(payload.model)
+    ? [payload.model, ...defaults.filter((m) => m !== payload.model)]
+    : defaults;
+
+  const userContent = hasImages
+    ? [
+        ...payload.framesBase64.map((b64) => ({
+          type: 'image_url',
+          image_url: { url: `data:image/jpeg;base64,${b64}` },
+        })),
+        { type: 'text', text: userText },
+      ]
+    : userText;
+
+  let lastError = 'OpenRouter request failed.';
+
+  for (const modelId of chain) {
+    const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+        'HTTP-Referer': typeof window !== 'undefined' ? window.location.origin : 'https://gta6-copilot.vercel.app',
+        'X-Title': 'GTA 6 Co-Pilot',
+      },
+      body: JSON.stringify({
+        model: modelId,
+        messages: [
+          { role: 'system', content: systemInstruction },
+          { role: 'user', content: userContent },
+        ],
+        temperature: 0.35,
+        max_tokens: payload.followUpContext ? 512 : 1200,
+      }),
+    });
+
+    const data = (await res.json().catch(() => ({}))) as OpenRouterRawResponse;
+    if (!res.ok) {
+      lastError = data.error?.message || `HTTP ${res.status} from ${modelId}`;
+      continue;
+    }
+
+    const rawContent = data.choices?.[0]?.message?.content;
+    const text =
+      typeof rawContent === 'string'
+        ? rawContent.trim()
+        : Array.isArray(rawContent)
+          ? rawContent
+              .map((p) => p.text ?? '')
+              .join('')
+              .trim()
+          : '';
+
+    if (!text) {
+      lastError = `Empty response from ${modelId}`;
+      continue;
+    }
+
+    const usedModel = data.model || modelId;
+
+    if (payload.followUpContext) {
+      return { followUpAnswer: text, modelUsed: usedModel };
+    }
+
+    try {
+      const parsed = extractJsonFromModelText(text);
+      const brief = normalizeBriefPayload(parsed, {
+        platform: payload.platform,
+        spoilerLevel: payload.spoilerLevel,
+        modelUsed: usedModel,
+        userQuestion: payload.question,
+      });
+      return { brief, modelUsed: usedModel };
+    } catch {
+      const fallbackText = text.replace(/```[\s\S]*?```/g, '').trim();
+      return {
+        modelUsed: usedModel,
+        brief: {
+          platform: payload.platform,
+          spoilerLevel: payload.spoilerLevel,
+          modelUsed: usedModel,
+          userQuestion: payload.question || 'What should I do next?',
+          missionTitle: payload.question || 'GTA 6 Tactical Brief',
+          locationHint: 'Leonida',
+          hudReadout: hasImages ? 'Visual scene analyzed' : 'Quick tactical query',
+          immediateAction: fallbackText.slice(0, 260),
+          steps: [{ title: 'Tactical Breakdown', detail: fallbackText }],
+          proTip: 'Use cover and check your minimap radar before advancing.',
+          searchQuery: `GTA 6 ${payload.question || 'mission'} walkthrough`,
+        },
+      };
+    }
+  }
+
+  throw new Error(lastError);
+}
+
 async function callGeminiDirect(
   apiKey: string,
   payload: AnalyzeRequestPayload
 ): Promise<AnalyzeApiResponse> {
-  const models = FALLBACK_CHAIN[payload.model] ?? ['gemini-4-hydrogen', 'gemini-3.8-flash'];
+  const models = GEMINI_FALLBACK_CHAIN[payload.model] ?? [
+    'gemini-4-hydrogen',
+    'gemini-3.8-flash',
+    'gemini-3.5-flash-lite',
+  ];
   const systemInstruction = buildSystemPrompt(payload.platform, payload.spoilerLevel);
   const userText = buildAnalyzeUserPrompt(payload);
 
@@ -84,7 +213,6 @@ async function callGeminiDirect(
 
     if (!res.ok) {
       lastError = data.error?.message || `HTTP ${res.status} from ${modelId}`;
-      // Retry next fallback model on rate-limit, overload, or unavailable model
       if (res.status === 429 || res.status === 503 || res.status === 404) {
         continue;
       }
@@ -138,32 +266,48 @@ async function callGeminiDirect(
 }
 
 /**
- * Checks whether the Vercel deployment has a server-side GEMINI_API_KEY configured.
+ * Checks whether the Vercel deployment has OPENROUTER_API_KEY or GEMINI_API_KEY configured.
  */
 export async function checkServerStatus(): Promise<{
   serverKeyConfigured: boolean;
-  defaultModel: string;
+  providers: { openrouter: boolean; gemini: boolean };
+  defaultModel: GeminiModelId;
 }> {
   try {
     const res = await fetch('/api/health');
-    if (!res.ok) return { serverKeyConfigured: false, defaultModel: 'gemini-4-hydrogen' };
+    if (!res.ok) {
+      return {
+        serverKeyConfigured: false,
+        providers: { openrouter: false, gemini: false },
+        defaultModel: 'openrouter/free',
+      };
+    }
     const data = (await res.json()) as {
       serverKeyConfigured?: boolean;
-      defaultModel?: string;
+      providers?: { openrouter?: boolean; gemini?: boolean };
+      defaultModel?: GeminiModelId;
     };
     return {
       serverKeyConfigured: Boolean(data.serverKeyConfigured),
-      defaultModel: data.defaultModel || 'gemini-4-hydrogen',
+      providers: {
+        openrouter: Boolean(data.providers?.openrouter),
+        gemini: Boolean(data.providers?.gemini),
+      },
+      defaultModel: data.defaultModel || 'openrouter/free',
     };
   } catch {
-    return { serverKeyConfigured: false, defaultModel: 'gemini-4-hydrogen' };
+    return {
+      serverKeyConfigured: false,
+      providers: { openrouter: false, gemini: false },
+      defaultModel: 'openrouter/free',
+    };
   }
 }
 
 /**
  * Primary analysis entry point:
- * - If the user supplied their own API key in Settings, calls Gemini directly from browser.
- * - Otherwise calls the Vercel Serverless Function `/api/analyze` (which uses server GEMINI_API_KEY).
+ * - If user supplied a browser key: auto-detects sk-or-... (OpenRouter) vs AIza... (Gemini).
+ * - Otherwise calls `/api/analyze` on Vercel (supports OPENROUTER_API_KEY & GEMINI_API_KEY).
  */
 export async function analyzeGameplay(
   payload: AnalyzeRequestPayload,
@@ -171,6 +315,9 @@ export async function analyzeGameplay(
 ): Promise<AnalyzeApiResponse> {
   const trimmedKey = userApiKey.trim();
   if (trimmedKey) {
+    if (isOpenRouterKey(trimmedKey)) {
+      return callOpenRouterDirect(trimmedKey, payload);
+    }
     return callGeminiDirect(trimmedKey, payload);
   }
 
@@ -184,16 +331,12 @@ export async function analyzeGameplay(
   if (!res.ok || data.error) {
     throw new Error(
       data.error ||
-        'No Gemini API key configured yet. Add GEMINI_API_KEY in Vercel or paste a free Google AI Studio key in Settings.'
+        'No API key configured yet. Add OPENROUTER_API_KEY or GEMINI_API_KEY in Vercel, or paste a free key in the API Key drawer.'
     );
   }
   return data;
 }
 
-/**
- * Sample demo tactical briefing so anyone can preview the full hands-free HUD,
- * checklist, and voice readout before connecting an API key.
- */
 export function buildSampleBrief(
   platform: Platform,
   spoilerLevel: SpoilerLevel
@@ -208,7 +351,7 @@ export function buildSampleBrief(
     createdAt: Date.now(),
     platform,
     spoilerLevel,
-    modelUsed: 'gemini-4-hydrogen (sample preview)',
+    modelUsed: 'openrouter/free (sample preview)',
     userQuestion: 'How do I slip past the security gate without triggering a 3-star chase?',
     missionTitle: 'Vice Port Yard · Stealth Infiltration (Sample)',
     locationHint: 'Vice City Docks — Container Loading Bay',

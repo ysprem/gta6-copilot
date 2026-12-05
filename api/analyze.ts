@@ -1,6 +1,12 @@
 type Platform = 'PS5' | 'Xbox' | 'PC';
 type SpoilerLevel = 'nudge' | 'walkthrough' | 'gold';
-type GeminiModelId = 'gemini-4-hydrogen' | 'gemini-3.8-flash' | 'gemini-3.5-flash-lite';
+type ModelId =
+  | 'openrouter/free'
+  | 'nvidia/nemotron-3.5-super-vl:free'
+  | 'google/gemma-4-31b-it:free'
+  | 'gemini-4-hydrogen'
+  | 'gemini-3.8-flash'
+  | 'gemini-3.5-flash-lite';
 
 interface ApiRequest {
   method?: string;
@@ -20,7 +26,7 @@ interface AnalyzeRequestPayload {
   question?: string;
   platform?: Platform;
   spoilerLevel?: SpoilerLevel;
-  model?: GeminiModelId;
+  model?: ModelId;
   enableSearchGrounding?: boolean;
   followUpContext?: {
     missionTitle: string;
@@ -50,7 +56,15 @@ interface GeminiRawResponse {
   error?: { message?: string };
 }
 
-const FALLBACK_CHAIN: Record<GeminiModelId, GeminiModelId[]> = {
+interface OpenRouterRawResponse {
+  model?: string;
+  choices?: Array<{
+    message?: { content?: string | Array<{ type?: string; text?: string }> };
+  }>;
+  error?: { message?: string };
+}
+
+const GEMINI_CHAIN: Record<string, string[]> = {
   'gemini-4-hydrogen': ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite'],
   'gemini-3.8-flash': ['gemini-3.8-flash', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite'],
   'gemini-3.5-flash-lite': ['gemini-3.5-flash-lite', 'gemini-3.8-flash'],
@@ -71,6 +85,10 @@ const SPOILER_DIRECTIVES: Record<SpoilerLevel, string> = {
     'SPOILER SHIELD = 100% / GOLD MEDAL: Give the optimal walkthrough PLUS hidden Gold Medal criteria, stealth/speedrun shortcuts, collectible/loot reminders, and fail-condition warnings.',
 };
 
+function isOpenRouterModel(model: string): boolean {
+  return model.includes('/');
+}
+
 function decodeEntities(input: string): string {
   return input
     .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
@@ -84,11 +102,6 @@ function decodeEntities(input: string): string {
     .trim();
 }
 
-/**
- * Free, zero-API-key live web context lookup via Google News RSS so even on
- * Google AI Studio's $0 Free Tier (March 2026 cutoff), Gemini gets fresh late-2026
- * GTA 6 headlines & guide links matching the user's question.
- */
 async function fetchLiveGuideHints(query: string): Promise<GroundingSource[]> {
   const cleaned = query.replace(/[^a-zA-Z0-9\s'-]/g, ' ').trim().slice(0, 80);
   if (cleaned.length < 4) return [];
@@ -221,6 +234,187 @@ function extractJson(raw: string): Record<string, unknown> {
   }
 }
 
+async function runOpenRouter(params: {
+  apiKey: string;
+  requestedModel: string;
+  systemInstruction: string;
+  userText: string;
+  frames: string[];
+  isFollowUp: boolean;
+}): Promise<{ text: string; modelUsed: string; sources: GroundingSource[] }> {
+  const { apiKey, requestedModel, systemInstruction, userText, frames, isFollowUp } = params;
+  const hasImages = frames.length > 0;
+
+  const defaultChain = hasImages
+    ? ['nvidia/nemotron-3.5-super-vl:free', 'google/gemma-4-31b-it:free', 'openrouter/free']
+    : ['openrouter/free', 'nvidia/nemotron-3.5-super-vl:free', 'google/gemma-4-31b-it:free'];
+
+  const chain = isOpenRouterModel(requestedModel)
+    ? [requestedModel, ...defaultChain.filter((m) => m !== requestedModel)]
+    : defaultChain;
+
+  const userContent = hasImages
+    ? [
+        ...frames.map((b64) => ({
+          type: 'image_url',
+          image_url: { url: `data:image/jpeg;base64,${b64}` },
+        })),
+        { type: 'text', text: userText },
+      ]
+    : userText;
+
+  let lastError = 'OpenRouter request failed.';
+
+  for (const modelId of chain) {
+    try {
+      const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+          'HTTP-Referer': 'https://gta6-copilot.vercel.app',
+          'X-Title': 'GTA 6 Co-Pilot',
+        },
+        body: JSON.stringify({
+          model: modelId,
+          messages: [
+            { role: 'system', content: systemInstruction },
+            { role: 'user', content: userContent },
+          ],
+          temperature: 0.35,
+          max_tokens: isFollowUp ? 512 : 1200,
+        }),
+      });
+
+      const data = (await res.json().catch(() => ({}))) as OpenRouterRawResponse;
+      if (!res.ok) {
+        lastError = data.error?.message || `HTTP ${res.status} from ${modelId}`;
+        continue;
+      }
+
+      const content = data.choices?.[0]?.message?.content;
+      const text =
+        typeof content === 'string'
+          ? content.trim()
+          : Array.isArray(content)
+            ? content
+                .map((p) => p.text ?? '')
+                .join('')
+                .trim()
+            : '';
+
+      if (!text) {
+        lastError = `Empty response from ${modelId}`;
+        continue;
+      }
+
+      return {
+        text,
+        modelUsed: data.model || modelId,
+        sources: [],
+      };
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : 'Network error reaching OpenRouter.';
+    }
+  }
+
+  throw new Error(lastError);
+}
+
+async function runGemini(params: {
+  apiKey: string;
+  requestedModel: string;
+  systemInstruction: string;
+  userText: string;
+  frames: string[];
+  isFollowUp: boolean;
+  enableSearchGrounding: boolean;
+}): Promise<{ text: string; modelUsed: string; sources: GroundingSource[] }> {
+  const {
+    apiKey,
+    requestedModel,
+    systemInstruction,
+    userText,
+    frames,
+    isFollowUp,
+    enableSearchGrounding,
+  } = params;
+
+  const models = GEMINI_CHAIN[requestedModel] ?? [
+    'gemini-4-hydrogen',
+    'gemini-3.8-flash',
+    'gemini-3.5-flash-lite',
+  ];
+
+  const imageParts = frames.map((b64) => ({
+    inline_data: { mime_type: 'image/jpeg', data: b64 },
+  }));
+
+  let lastError = 'Gemini API request failed.';
+
+  for (const modelId of models) {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      modelId
+    )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+    const body: Record<string, unknown> = {
+      system_instruction: { parts: [{ text: systemInstruction }] },
+      contents: [{ role: 'user', parts: [...imageParts, { text: userText }] }],
+      generationConfig: {
+        temperature: 0.35,
+        maxOutputTokens: isFollowUp ? 512 : 1200,
+      },
+    };
+
+    if (enableSearchGrounding) {
+      body.tools = [{ google_search: {} }];
+    }
+
+    try {
+      const upstream = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+
+      const data = (await upstream.json().catch(() => ({}))) as GeminiRawResponse;
+      if (!upstream.ok) {
+        lastError = data.error?.message || `HTTP ${upstream.status} from ${modelId}`;
+        if (upstream.status === 429 || upstream.status === 503 || upstream.status === 404) {
+          continue;
+        }
+        throw new Error(lastError);
+      }
+
+      const candidate = data.candidates?.[0];
+      const text =
+        candidate?.content?.parts
+          ?.map((p) => p.text ?? '')
+          .join('')
+          .trim() ?? '';
+
+      if (!text) {
+        lastError = `Empty response from ${modelId}`;
+        continue;
+      }
+
+      const sources: GroundingSource[] = (
+        candidate?.groundingMetadata?.groundingChunks ?? []
+      )
+        .map((c) => c.web)
+        .filter((w): w is { title: string; uri: string } => Boolean(w?.uri))
+        .map((w) => ({ title: w.title || w.uri, uri: w.uri }))
+        .slice(0, 5);
+
+      return { text, modelUsed: modelId, sources };
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : 'Network error reaching Gemini.';
+    }
+  }
+
+  throw new Error(lastError);
+}
+
 export default async function handler(req: ApiRequest, res: ApiResponse) {
   res.setHeader('Cache-Control', 'no-store');
 
@@ -229,11 +423,13 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     return;
   }
 
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
+  const openRouterKey = process.env.OPENROUTER_API_KEY?.trim();
+  const geminiKey = process.env.GEMINI_API_KEY?.trim();
+
+  if (!openRouterKey && !geminiKey) {
     res.status(503).json({
       error:
-        'Server GEMINI_API_KEY is not set yet. Add it in Vercel Project Settings → Environment Variables and Redeploy, or paste a free Google AI Studio key in the app API Key drawer.',
+        'No server API key configured yet. Add OPENROUTER_API_KEY (free at openrouter.ai/keys) or GEMINI_API_KEY in Vercel → Settings → Environment Variables and Redeploy, or paste a key in the app API Key drawer.',
     });
     return;
   }
@@ -257,10 +453,9 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
 
   const platform: Platform = payload.platform || 'PS5';
   const spoilerLevel: SpoilerLevel = payload.spoilerLevel || 'walkthrough';
-  const requestedModel: GeminiModelId = payload.model || 'gemini-4-hydrogen';
-  const models = FALLBACK_CHAIN[requestedModel] ?? ['gemini-4-hydrogen', 'gemini-3.8-flash'];
+  const requestedModel: string =
+    payload.model || (openRouterKey ? 'openrouter/free' : 'gemini-4-hydrogen');
 
-  // Pull free live guide hints when user typed a specific question (non-blocking 3s timeout)
   const liveHints =
     !payload.followUpContext && question.length >= 6
       ? await fetchLiveGuideHints(question)
@@ -268,147 +463,186 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
 
   const systemInstruction = buildSystemPrompt(platform, spoilerLevel);
   const userText = buildUserPrompt(payload, platform, spoilerLevel, liveHints);
-  const imageParts = frames.map((b64) => ({
-    inline_data: { mime_type: 'image/jpeg', data: b64 },
-  }));
+  const isFollowUp = Boolean(payload.followUpContext);
 
-  let lastError = 'Gemini API request failed.';
+  // Choose provider order: honor OpenRouter when requested or when OPENROUTER_API_KEY is present,
+  // and cross-fallback cleanly if both keys exist!
+  const preferOpenRouter =
+    Boolean(openRouterKey) && (isOpenRouterModel(requestedModel) || !geminiKey);
 
-  for (const modelId of models) {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-      modelId
-    )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const attempts: Array<() => Promise<{ text: string; modelUsed: string; sources: GroundingSource[] }>> = [];
 
-    const body: Record<string, unknown> = {
-      system_instruction: { parts: [{ text: systemInstruction }] },
-      contents: [{ role: 'user', parts: [...imageParts, { text: userText }] }],
-      generationConfig: {
-        temperature: 0.35,
-        maxOutputTokens: payload.followUpContext ? 512 : 1200,
-      },
-    };
-
-    if (payload.enableSearchGrounding) {
-      body.tools = [{ google_search: {} }];
-    }
-
-    try {
-      const upstream = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-
-      const data = (await upstream.json().catch(() => ({}))) as GeminiRawResponse;
-
-      if (!upstream.ok) {
-        lastError = data.error?.message || `HTTP ${upstream.status} from ${modelId}`;
-        if (upstream.status === 429 || upstream.status === 503 || upstream.status === 404) {
-          continue;
-        }
-        res.status(upstream.status).json({ error: lastError });
-        return;
-      }
-
-      const candidate = data.candidates?.[0];
-      const text =
-        candidate?.content?.parts
-          ?.map((p) => p.text ?? '')
-          .join('')
-          .trim() ?? '';
-
-      if (!text) {
-        lastError = `Empty response from ${modelId}`;
-        continue;
-      }
-
-      const groundedSources: GroundingSource[] = (
-        candidate?.groundingMetadata?.groundingChunks ?? []
-      )
-        .map((c) => c.web)
-        .filter((w): w is { title: string; uri: string } => Boolean(w?.uri))
-        .map((w) => ({ title: w.title || w.uri, uri: w.uri }))
-        .slice(0, 5);
-
-      const mergedSources =
-        groundedSources.length > 0 ? groundedSources : liveHints.slice(0, 3);
-
-      if (payload.followUpContext) {
-        res.status(200).json({
-          followUpAnswer: text,
-          modelUsed: modelId,
-          sources: mergedSources.length > 0 ? mergedSources : undefined,
-        });
-        return;
-      }
-
-      const parsed = extractJson(text);
-      const str = (v: unknown, fb: string) =>
-        typeof v === 'string' && v.trim().length > 0 ? v.trim() : fb;
-
-      const rawSteps = Array.isArray(parsed.steps) ? parsed.steps : [];
-      const steps: TacticalStep[] = rawSteps
-        .map((item): TacticalStep | null => {
-          if (!item || typeof item !== 'object') return null;
-          const obj = item as Record<string, unknown>;
-          const title = str(obj.title, '');
-          const detail = str(obj.detail, '');
-          if (!title && !detail) return null;
-          const controls = Array.isArray(obj.controls)
-            ? obj.controls
-                .filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
-                .slice(0, 4)
-            : undefined;
-          return {
-            title: title || 'Next Step',
-            detail: detail || title,
-            controls: controls && controls.length > 0 ? controls : undefined,
-          };
+  if (preferOpenRouter && openRouterKey) {
+    attempts.push(() =>
+      runOpenRouter({
+        apiKey: openRouterKey,
+        requestedModel,
+        systemInstruction,
+        userText,
+        frames,
+        isFollowUp,
+      })
+    );
+    if (geminiKey) {
+      attempts.push(() =>
+        runGemini({
+          apiKey: geminiKey,
+          requestedModel,
+          systemInstruction,
+          userText,
+          frames,
+          isFollowUp,
+          enableSearchGrounding: Boolean(payload.enableSearchGrounding),
         })
-        .filter((s): s is TacticalStep => Boolean(s))
-        .slice(0, 6);
+      );
+    }
+  } else {
+    if (geminiKey) {
+      attempts.push(() =>
+        runGemini({
+          apiKey: geminiKey,
+          requestedModel,
+          systemInstruction,
+          userText,
+          frames,
+          isFollowUp,
+          enableSearchGrounding: Boolean(payload.enableSearchGrounding),
+        })
+      );
+    }
+    if (openRouterKey) {
+      attempts.push(() =>
+        runOpenRouter({
+          apiKey: openRouterKey,
+          requestedModel,
+          systemInstruction,
+          userText,
+          frames,
+          isFollowUp,
+        })
+      );
+    }
+  }
 
-      const missionTitle = str(parsed.missionTitle, question || 'Active GTA 6 Scene');
-      const goldReq = str(parsed.goldRequirement, '');
+  let output: { text: string; modelUsed: string; sources: GroundingSource[] } | null = null;
+  let lastError = 'AI request failed.';
 
+  for (const run of attempts) {
+    try {
+      output = await run();
+      break;
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : 'Upstream provider error.';
+    }
+  }
+
+  if (!output) {
+    res.status(502).json({ error: lastError });
+    return;
+  }
+
+  const mergedSources =
+    output.sources.length > 0 ? output.sources : liveHints.slice(0, 3);
+
+  if (isFollowUp) {
+    res.status(200).json({
+      followUpAnswer: output.text,
+      modelUsed: output.modelUsed,
+      sources: mergedSources.length > 0 ? mergedSources : undefined,
+    });
+    return;
+  }
+
+  try {
+    const parsed = extractJson(output.text);
+    const str = (v: unknown, fb: string) =>
+      typeof v === 'string' && v.trim().length > 0 ? v.trim() : fb;
+
+    const rawSteps = Array.isArray(parsed.steps) ? parsed.steps : [];
+    const steps: TacticalStep[] = rawSteps
+      .map((item): TacticalStep | null => {
+        if (!item || typeof item !== 'object') return null;
+        const obj = item as Record<string, unknown>;
+        const title = str(obj.title, '');
+        const detail = str(obj.detail, '');
+        if (!title && !detail) return null;
+        const controls = Array.isArray(obj.controls)
+          ? obj.controls
+              .filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+              .slice(0, 4)
+          : undefined;
+        return {
+          title: title || 'Next Step',
+          detail: detail || title,
+          controls: controls && controls.length > 0 ? controls : undefined,
+        };
+      })
+      .filter((s): s is TacticalStep => Boolean(s))
+      .slice(0, 6);
+
+    const missionTitle = str(parsed.missionTitle, question || 'Active GTA 6 Scene');
+    const goldReq = str(parsed.goldRequirement, '');
+
+    res.status(200).json({
+      brief: {
+        platform,
+        spoilerLevel,
+        modelUsed: output.modelUsed,
+        userQuestion: question || 'What should I do next?',
+        missionTitle,
+        locationHint: str(parsed.locationHint, 'Leonida'),
+        hudReadout: str(
+          parsed.hudReadout,
+          frames.length > 0 ? 'Visual scene analyzed' : 'Quick tactical query (no screenshot)'
+        ),
+        immediateAction: str(
+          parsed.immediateAction,
+          'Check the minimap waypoint and use cover before advancing.'
+        ),
+        steps:
+          steps.length > 0
+            ? steps
+            : [
+                {
+                  title: 'Check Objective & Cover',
+                  detail: 'Follow the highlighted waypoint on your minimap while watching patrol sightlines.',
+                },
+              ],
+        proTip: str(parsed.proTip, 'Take hard cover to peek corners before committing.'),
+        goldRequirement: goldReq || undefined,
+        searchQuery: str(parsed.searchQuery, `GTA 6 ${missionTitle} walkthrough`),
+        sources: mergedSources.length > 0 ? mergedSources : undefined,
+      },
+      modelUsed: output.modelUsed,
+      sources: mergedSources.length > 0 ? mergedSources : undefined,
+    });
+  } catch (err) {
+    // Graceful plain-text fallback if a free open model ignores strict JSON formatting
+    const fallbackText = output.text.replace(/```[\s\S]*?```/g, '').trim();
+    if (fallbackText.length > 12) {
+      const missionTitle = question || 'GTA 6 Tactical Brief';
       res.status(200).json({
         brief: {
           platform,
           spoilerLevel,
-          modelUsed: modelId,
+          modelUsed: output.modelUsed,
           userQuestion: question || 'What should I do next?',
           missionTitle,
-          locationHint: str(parsed.locationHint, 'Leonida'),
-          hudReadout: str(
-            parsed.hudReadout,
-            frames.length > 0 ? 'Visual scene analyzed' : 'Quick tactical query (no screenshot)'
-          ),
-          immediateAction: str(
-            parsed.immediateAction,
-            'Check the minimap waypoint and use cover before advancing.'
-          ),
-          steps:
-            steps.length > 0
-              ? steps
-              : [
-                  {
-                    title: 'Check Objective & Cover',
-                    detail: 'Follow the highlighted waypoint on your minimap while watching patrol sightlines.',
-                  },
-                ],
-          proTip: str(parsed.proTip, 'Take hard cover to peek corners before committing.'),
-          goldRequirement: goldReq || undefined,
-          searchQuery: str(parsed.searchQuery, `GTA 6 ${missionTitle} walkthrough`),
+          locationHint: 'Leonida',
+          hudReadout: frames.length > 0 ? 'Visual scene analyzed' : 'Quick tactical query',
+          immediateAction: fallbackText.slice(0, 260),
+          steps: [{ title: 'Tactical Breakdown', detail: fallbackText }],
+          proTip: 'Use cover and check your minimap radar before pushing forward.',
+          searchQuery: `GTA 6 ${missionTitle} walkthrough`,
           sources: mergedSources.length > 0 ? mergedSources : undefined,
         },
-        modelUsed: modelId,
+        modelUsed: output.modelUsed,
         sources: mergedSources.length > 0 ? mergedSources : undefined,
       });
       return;
-    } catch (err) {
-      lastError = err instanceof Error ? err.message : 'Network error reaching Gemini.';
     }
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Could not parse AI response.',
+    });
   }
-
-  res.status(502).json({ error: lastError });
 }

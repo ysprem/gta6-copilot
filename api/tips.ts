@@ -341,6 +341,104 @@ async function curateDailyDropWithGemini(
   return null;
 }
 
+async function curateDailyDropWithOpenRouter(
+  apiKey: string,
+  rssItems: RssItem[],
+  platform: string
+): Promise<{ tips: GameTip[]; modelUsed: string } | null> {
+  const todayLabel = new Date().toLocaleDateString('en-US', {
+    weekday: 'long',
+    month: 'short',
+    day: 'numeric',
+  });
+
+  const articlesBlock = rssItems
+    .slice(0, 12)
+    .map(
+      (it, idx) =>
+        `[${idx}] (${it.bucketHint}) "${it.title}" — ${it.source} (${it.pubDate || 'recent'})`
+    )
+    .join('\n');
+
+  const prompt = [
+    `You are Vice Co-Pilot curating today's (${todayLabel}) Daily Vice Drop for friends playing GTA 6 on ${platform}.`,
+    'Make it a fun, varied mix of Things to Do, Side Missions, Hacks & Tricks, Obscure Facts, Secrets, and Tips.',
+    'Base each card on one of these live articles (cite sourceIndex):',
+    articlesBlock,
+    'Return ONLY valid JSON (no markdown fences) with 6 varied cards:',
+    '{"tips":[{"title":"Catchy 5-9 word title","summary":"Fun 1-2 sentence spoiler-free teaser","category":"Things to Do|Side Missions|Hacks & Tricks|Obscure Facts|Secrets|Tips","sourceIndex":0}]}',
+  ].join('\n\n');
+
+  try {
+    const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+        'HTTP-Referer': 'https://gta6-copilot.vercel.app',
+        'X-Title': 'GTA 6 Co-Pilot',
+      },
+      body: JSON.stringify({
+        model: 'openrouter/free',
+        messages: [{ role: 'user', content: prompt }],
+        temperature: 0.65,
+        max_tokens: 1000,
+      }),
+    });
+
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      model?: string;
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    const rawText = data.choices?.[0]?.message?.content?.trim() ?? '';
+    if (!rawText) return null;
+
+    const parsed = extractJson(rawText);
+    const rawTips = Array.isArray(parsed.tips) ? parsed.tips : [];
+    const mapped: GameTip[] = [];
+
+    for (let i = 0; i < rawTips.length; i++) {
+      const entry = rawTips[i] as Record<string, unknown>;
+      const title = typeof entry.title === 'string' ? entry.title.trim() : '';
+      const summary = typeof entry.summary === 'string' ? entry.summary.trim() : '';
+      if (!title || !summary) continue;
+
+      const srcIdx =
+        typeof entry.sourceIndex === 'number' &&
+        entry.sourceIndex >= 0 &&
+        entry.sourceIndex < rssItems.length
+          ? entry.sourceIndex
+          : i % rssItems.length;
+      const src = rssItems[srcIdx];
+      const rawCat =
+        typeof entry.category === 'string' ? (entry.category.trim() as TipCategory) : null;
+      const category =
+        rawCat && VALID_CATEGORIES.has(rawCat)
+          ? rawCat
+          : inferCategory(`${title} ${summary}`, src?.bucketHint || 'Tips');
+
+      mapped.push({
+        id: `daily_${new Date().toISOString().slice(0, 10)}_${i}_${title.slice(0, 12).replace(/\W+/g, '').toLowerCase()}`,
+        title,
+        summary,
+        category,
+        sourceName: src?.source || 'Vice Daily Drop',
+        sourceUrl: src?.link,
+        publishedAt: src?.pubDate || undefined,
+        isLive: true,
+      });
+    }
+
+    if (mapped.length >= 3) {
+      return { tips: mapped.slice(0, 6), modelUsed: data.model || 'openrouter/free' };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 export default async function handler(req: ApiRequest, res: ApiResponse) {
   if (req.method && req.method !== 'GET') {
     res.status(405).json({ error: 'Method not allowed' });
@@ -368,9 +466,24 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     return;
   }
 
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (apiKey) {
-    const digested = await curateDailyDropWithGemini(apiKey, rssItems, platform);
+  const openRouterKey = process.env.OPENROUTER_API_KEY?.trim();
+  const geminiKey = process.env.GEMINI_API_KEY?.trim();
+
+  if (openRouterKey) {
+    const digested = await curateDailyDropWithOpenRouter(openRouterKey, rssItems, platform);
+    if (digested) {
+      res.status(200).json({
+        tips: digested.tips,
+        fetchedAt: Date.now(),
+        poweredBy: `Daily Live Web + ${digested.modelUsed}`,
+        liveFeedCount: rssItems.length,
+      });
+      return;
+    }
+  }
+
+  if (geminiKey) {
+    const digested = await curateDailyDropWithGemini(geminiKey, rssItems, platform);
     if (digested) {
       res.status(200).json({
         tips: digested.tips,

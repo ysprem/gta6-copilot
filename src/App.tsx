@@ -60,6 +60,10 @@ const QUICK_PROMPTS = [
 export function App() {
   const [settings, setSettings] = useState<CopilotSettings>(() => loadSettings());
   const [serverKeyConfigured, setServerKeyConfigured] = useState<boolean>(false);
+  const [serverProviders, setServerProviders] = useState<{ openrouter: boolean; gemini: boolean }>({
+    openrouter: false,
+    gemini: false,
+  });
   const [statusChecked, setStatusChecked] = useState<boolean>(false);
 
   const [frames, setFrames] = useState<CapturedFrame[]>([]);
@@ -84,7 +88,17 @@ export function App() {
   useEffect(() => {
     checkServerStatus().then((res) => {
       setServerKeyConfigured(res.serverKeyConfigured);
+      setServerProviders(res.providers);
       setStatusChecked(true);
+      if (res.providers.openrouter) {
+        setSettings((prev) => {
+          if (prev.userApiKey.trim()) return prev;
+          if (prev.model.includes('/')) return prev;
+          const next = { ...prev, model: res.defaultModel };
+          saveSettings(next);
+          return next;
+        });
+      }
     });
   }, []);
 
@@ -856,6 +870,7 @@ export function App() {
         <SettingsModal
           settings={settings}
           serverKeyConfigured={serverKeyConfigured}
+          serverProviders={serverProviders}
           onUpdate={updateSettings}
           onClose={() => setSettingsOpen(false)}
         />
