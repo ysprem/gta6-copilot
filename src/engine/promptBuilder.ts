@@ -49,11 +49,14 @@ export function buildAnalyzeUserPrompt(payload: AnalyzeRequestPayload): string {
   const frameNote =
     payload.framesBase64.length > 1
       ? `These ${payload.framesBase64.length} images are chronological keyframes extracted from a gameplay video clip (${(payload.frameLabels ?? []).join(', ')}). Pay attention to motion and what went wrong or changed across frames.`
-      : 'This image is a live photo or screenshot from the player’s screen.';
+      : payload.framesBase64.length === 1
+        ? 'This image is a live photo or screenshot from the player’s screen.'
+        : 'No screenshot was attached — the player is asking a quick live GTA 6 gameplay question directly from the couch.';
 
-  const circleNote = payload.hasCircleAnnotation
-    ? 'IMPORTANT: The player drew a bright CORAL/RED circle or mark directly on the image to point at something specific—prioritize explaining or reaching that circled area!'
-    : '';
+  const circleNote =
+    payload.framesBase64.length > 0 && payload.hasCircleAnnotation
+      ? 'IMPORTANT: The player drew a bright CORAL/RED circle or mark directly on the image to point at something specific—prioritize explaining or reaching that circled area!'
+      : '';
 
   const question = payload.question.trim() || 'What should I do right now to beat this part?';
 

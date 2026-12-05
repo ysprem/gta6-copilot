@@ -62,6 +62,8 @@ export interface TacticalBrief {
   sources?: GroundingSource[];
   /** Small thumbnail dataUrl saved in local mission history */
   thumbnailDataUrl?: string;
+  /** Pin favorite guides/tricks to the top of Mission Log */
+  pinned?: boolean;
   /** Follow-up Q&A exchanges attached to this briefing */
   followUps?: Array<{
     id: string;
