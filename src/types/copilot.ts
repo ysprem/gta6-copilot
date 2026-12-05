@@ -108,7 +108,13 @@ export interface AnalyzeApiResponse {
   error?: string;
 }
 
-export type TipCategory = 'Missions' | 'Money' | 'Combat' | 'Driving' | 'Secrets' | 'News';
+export type TipCategory =
+  | 'Things to Do'
+  | 'Side Missions'
+  | 'Hacks & Tricks'
+  | 'Obscure Facts'
+  | 'Secrets'
+  | 'Tips';
 
 export interface GameTip {
   id: string;

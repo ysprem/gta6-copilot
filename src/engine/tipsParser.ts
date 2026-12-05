@@ -22,9 +22,6 @@ export function decodeHtmlEntities(input: string): string {
     .trim();
 }
 
-/**
- * Lightweight zero-dependency RSS <item> parser for Google News & community feeds.
- */
 export function parseRssItems(xml: string, limit = 12): RssItem[] {
   const items: RssItem[] = [];
   const itemMatches = xml.matchAll(/<item\b[^>]*>([\s\S]*?)<\/item>/gi);
@@ -40,7 +37,6 @@ export function parseRssItems(xml: string, limit = 12): RssItem[] {
     const link = decodeHtmlEntities(rawLink);
     if (!fullTitle || !link) continue;
 
-    // Google News titles often end with " - Source Name"
     let cleanTitle = fullTitle;
     let source = decodeHtmlEntities(rawSource);
     const dashIdx = fullTitle.lastIndexOf(' - ');
@@ -64,18 +60,28 @@ export function parseRssItems(xml: string, limit = 12): RssItem[] {
 
 export function inferTipCategory(text: string): TipCategory {
   const lower = text.toLowerCase();
-  if (/(money|cash|heist|grind|sell|business|million|rich)/.test(lower)) return 'Money';
-  if (/(stealth|combat|weapon|gun|shoot|police|wanted|cops|armor)/.test(lower)) return 'Combat';
-  if (/(car|drive|drift|bike|boat|jet|vehicle|chase|escape)/.test(lower)) return 'Driving';
-  if (/(secret|easter egg|hidden|collectible|map|location|unlock)/.test(lower)) return 'Secrets';
-  if (/(mission|walkthrough|chapter|guide|boss|gold medal|objective)/.test(lower)) return 'Missions';
-  return 'News';
+  if (/(side mission|side quest|stranger|encounter|bounty|random event|heist)/.test(lower)) {
+    return 'Side Missions';
+  }
+  if (/(hack|glitch|trick|exploit|shortcut|mechanic|fast money|unlimited)/.test(lower)) {
+    return 'Hacks & Tricks';
+  }
+  if (/(fact|detail|missed|easter egg|reference|myth|npc|realistic|weird)/.test(lower)) {
+    return 'Obscure Facts';
+  }
+  if (/(things to do|fun|activity|minigame|stunt|explore|club|beach|boat|hangout)/.test(lower)) {
+    return 'Things to Do';
+  }
+  if (/(secret|hidden|collectible|unlock|location|map)/.test(lower)) {
+    return 'Secrets';
+  }
+  return 'Tips';
 }
 
 export function formatRelativeTime(pubDate?: string, now: number = Date.now()): string {
-  if (!pubDate) return 'Fresh';
+  if (!pubDate) return 'Today';
   const parsed = Date.parse(pubDate);
-  if (Number.isNaN(parsed)) return 'Fresh';
+  if (Number.isNaN(parsed)) return 'Today';
   const diffMin = Math.max(1, Math.round((now - parsed) / 60000));
   if (diffMin < 60) return `${diffMin}m ago`;
   const diffHr = Math.round(diffMin / 60);
@@ -90,7 +96,7 @@ export function rssItemsToFallbackTips(items: RssItem[]): GameTip[] {
   return items.slice(0, 6).map((item, idx) => ({
     id: `rss_${idx}_${item.title.slice(0, 18).replace(/\W+/g, '').toLowerCase()}`,
     title: item.title,
-    summary: `Fresh GTA 6 intel from ${item.source}. Tap the source link for the full guide or drop a screenshot below for tailored step-by-step help.`,
+    summary: `Featured in ${item.source}. Tap Read Article for the full breakdown, or drop a screenshot below to get live help right from your screen.`,
     category: inferTipCategory(item.title),
     sourceName: item.source,
     sourceUrl: item.link,
@@ -100,8 +106,8 @@ export function rssItemsToFallbackTips(items: RssItem[]): GameTip[] {
 }
 
 /**
- * Orders tips so unseen tips appear first on every visit, ensuring returning
- * players and friends always greet a fresh tip right at the top.
+ * Orders items so unseen drops appear first on every visit, ensuring returning
+ * players and friends always greet a fresh discovery right at the top.
  */
 export function orderTipsForVisit(tips: GameTip[], seenIds: string[]): GameTip[] {
   if (tips.length <= 1) return tips;
@@ -111,56 +117,65 @@ export function orderTipsForVisit(tips: GameTip[], seenIds: string[]): GameTip[]
   if (unseen.length > 0) {
     return [...unseen, ...alreadySeen];
   }
-  // If user has seen all of them, rotate by visit timestamp so it still feels fresh
-  const shift = Math.floor(Date.now() / 1000) % tips.length;
+  const daySeed = Math.floor(Date.now() / 86400000);
+  const shift = daySeed % tips.length;
   return [...tips.slice(shift), ...tips.slice(0, shift)];
 }
 
-/** Built-in curated GTA tactical tips used only when offline or in local Vite dev without /api */
+/** Curated diverse GTA fallback cards used only when offline or in local Vite dev without /api */
 export const OFFLINE_FIELD_TIPS: GameTip[] = [
   {
-    id: 'builtin_cover_swap',
-    title: 'Snap Hard Cover Before Peeking Interiors',
+    id: 'drop_things_stunt',
+    title: 'Sunset Causeway Boat-to-Bridge Stunt Run',
     summary:
-      'Before entering high-security rooms or alleys, tap cover against the doorframe to check patrol cones and security cameras without triggering instant gunfire.',
-    category: 'Combat',
-    sourceName: 'Vice Field Manual',
+      'Take a jet ski or speedboat down the Vice coastal canals at dusk, hit the marina wake ramps, and see who in your squad can clear the low drawbridge first.',
+    category: 'Things to Do',
+    sourceName: 'Vice Daily Drop',
     isLive: false,
   },
   {
-    id: 'builtin_escape_park',
-    title: 'Pre-Stage Your Getaway Facing the Exit',
+    id: 'drop_side_encounters',
+    title: 'Check Alleyways & Strip Malls After Dusk for Hidden Side Encounters',
     summary:
-      'Before starting any heist or robbery objective, back your fastest car into the curb facing the nearest highway or alley so you skip a 5-second U-turn under fire.',
-    category: 'Driving',
-    sourceName: 'Vice Field Manual',
+      'Many optional Leonida stranger events only pop up on your radar at specific times of day—cruising slow off the main highway unlocks wild mini-storylines.',
+    category: 'Side Missions',
+    sourceName: 'Vice Daily Drop',
     isLive: false,
   },
   {
-    id: 'builtin_break_los',
-    title: 'Break Line-of-Sight Twice to Clear Wanted Stars',
+    id: 'drop_hack_escape',
+    title: 'Two-Step Wanted Hack: Break Sightlines, Then Swap Rides',
     summary:
-      'Cutting into a parking garage, underpass, or coastal canal works fastest when you switch vehicles after your minimap stops flashing blue and red.',
-    category: 'Driving',
-    sourceName: 'Vice Field Manual',
+      'Diving into a multi-story parking deck and switching to an unmarked parked car drops police search cones way faster than trying to outrun choppers on the highway.',
+    category: 'Hacks & Tricks',
+    sourceName: 'Vice Daily Drop',
     isLive: false,
   },
   {
-    id: 'builtin_circle_hud',
-    title: 'Circle Any Confusing Minimap Icon',
+    id: 'drop_fact_npc',
+    title: 'NPCs React Differently Based on Weather & Your Vehicle Condition',
     summary:
-      'Stuck on a side encounter or locked keypad? Snap your TV and draw a coral circle around the icon or door—Co-Pilot reads the exact spot you highlight.',
+      'Watch pedestrians and rival drivers when you roll up in a beaten-up car during a tropical storm—street chatter, phone filming, and traffic reactions shift dynamically.',
+    category: 'Obscure Facts',
+    sourceName: 'Vice Daily Drop',
+    isLive: false,
+  },
+  {
+    id: 'drop_secret_circle',
+    title: 'Found a Weird Door, Symbol, or Map Blip? Circle It Below',
+    summary:
+      'Snap a photo of any mysterious graffiti, locked keypad, or unfamiliar icon on your TV and circle it—Co-Pilot will inspect it and link you straight to community discoveries.',
     category: 'Secrets',
-    sourceName: 'Vice Field Manual',
+    sourceName: 'Vice Daily Drop',
     isLive: false,
   },
   {
-    id: 'builtin_gold_replay',
-    title: 'Toggle 100% Gold Shield Before Big Story Jobs',
+    id: 'drop_tip_stage_car',
+    title: 'Pre-Stage Your Getaway Car Facing the Exit Curb',
     summary:
-      'Flip the Spoiler Shield to 100% Gold right before starting a major mission if you want missable time limits, headshot targets, and stealth bonuses up front.',
-    category: 'Missions',
-    sourceName: 'Vice Field Manual',
+      'Before kicking off any heist or store job, back your fastest ride into the curb pointing toward the nearest main road so you shave off 5 chaotic seconds under fire.',
+    category: 'Tips',
+    sourceName: 'Vice Daily Drop',
     isLive: false,
   },
 ];

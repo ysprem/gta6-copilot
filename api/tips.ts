@@ -1,4 +1,10 @@
-type TipCategory = 'Missions' | 'Money' | 'Combat' | 'Driving' | 'Secrets' | 'News';
+type TipCategory =
+  | 'Things to Do'
+  | 'Side Missions'
+  | 'Hacks & Tricks'
+  | 'Obscure Facts'
+  | 'Secrets'
+  | 'Tips';
 
 interface ApiRequest {
   method?: string;
@@ -16,6 +22,7 @@ interface RssItem {
   link: string;
   pubDate: string;
   source: string;
+  bucketHint: TipCategory;
 }
 
 interface GameTip {
@@ -29,48 +36,75 @@ interface GameTip {
   isLive: boolean;
 }
 
-const RSS_FEEDS = [
-  'https://news.google.com/rss/search?q=%22GTA+6%22+(tips+OR+guide+OR+secrets+OR+walkthrough+OR+money+OR+missions)+when:14d&hl=en-US&gl=US&ceid=US:en',
-  'https://news.google.com/rss/search?q=%22Grand+Theft+Auto+VI%22+(tips+OR+guide+OR+gameplay+OR+patch)+when:21d&hl=en-US&gl=US&ceid=US:en',
+/**
+ * Four distinct live RSS feeds so every daily drop mixes unique activities,
+ * side missions, Easter eggs / obscure facts, cool hacks, and gameplay tips.
+ */
+const RSS_FEEDS: Array<{ url: string; bucketHint: TipCategory }> = [
+  {
+    bucketHint: 'Things to Do',
+    url: 'https://news.google.com/rss/search?q=%22GTA+6%22+(%22things+to+do%22+OR+activities+OR+minigames+OR+stunts+OR+hangout)+when:30d&hl=en-US&gl=US&ceid=US:en',
+  },
+  {
+    bucketHint: 'Side Missions',
+    url: 'https://news.google.com/rss/search?q=%22GTA+6%22+(%22side+missions%22+OR+%22side+quests%22+OR+strangers+OR+encounters)+when:30d&hl=en-US&gl=US&ceid=US:en',
+  },
+  {
+    bucketHint: 'Obscure Facts',
+    url: 'https://news.google.com/rss/search?q=%22GTA+6%22+(%22easter+eggs%22+OR+%22hidden+details%22+OR+%22details+you+missed%22+OR+secrets)+when:30d&hl=en-US&gl=US&ceid=US:en',
+  },
+  {
+    bucketHint: 'Hacks & Tricks',
+    url: 'https://news.google.com/rss/search?q=%22GTA+6%22+(tricks+OR+hacks+OR+tips+OR+glitches+OR+%22hidden+mechanics%22)+when:21d&hl=en-US&gl=US&ceid=US:en',
+  },
 ];
 
 const FALLBACK_TIPS: GameTip[] = [
   {
-    id: 'builtin_cover_swap',
-    title: 'Snap Hard Cover Before Peeking Interiors',
+    id: 'drop_things_stunt',
+    title: 'Sunset Causeway Boat-to-Bridge Stunt Run',
     summary:
-      'Tap cover against doorframes before stepping into high-security interiors to check patrol cones and camera sweeps safely.',
-    category: 'Combat',
-    sourceName: 'Vice Field Manual',
+      'Take a jet ski down the Vice coastal canals at dusk, hit the marina wake ramps, and see who in your squad clears the drawbridge first.',
+    category: 'Things to Do',
+    sourceName: 'Vice Daily Drop',
     isLive: false,
   },
   {
-    id: 'builtin_escape_park',
-    title: 'Pre-Stage Your Getaway Facing the Exit',
+    id: 'drop_side_encounters',
+    title: 'Cruise Off-Highway After Dusk for Hidden Side Encounters',
     summary:
-      'Back your fastest car into the curb facing the highway before starting any robbery so you skip a U-turn under fire.',
-    category: 'Driving',
-    sourceName: 'Vice Field Manual',
+      'Optional Leonida stranger events often trigger only at specific times of day—slow cruising through strip malls and alleys unlocks wild mini-storylines.',
+    category: 'Side Missions',
+    sourceName: 'Vice Daily Drop',
     isLive: false,
   },
   {
-    id: 'builtin_break_los',
-    title: 'Break Line-of-Sight Twice to Clear Stars',
+    id: 'drop_hack_escape',
+    title: 'Two-Step Police Escape Hack: Break Sight, Then Swap Cars',
     summary:
-      'Cut into a parking deck or underpass and swap vehicles once the minimap stops flashing blue and red.',
-    category: 'Driving',
-    sourceName: 'Vice Field Manual',
+      'Cut into a parking deck and jump into an unmarked parked ride once the minimap stops flashing to drop choppers fast.',
+    category: 'Hacks & Tricks',
+    sourceName: 'Vice Daily Drop',
+    isLive: false,
+  },
+  {
+    id: 'drop_fact_npc',
+    title: 'Watch NPCs React Dynamically to Storms & Beaten-Up Cars',
+    summary:
+      'Roll into a busy strip during a tropical downpour in a wrecked ride—street chatter, bystander filming, and traffic reactions shift on the fly.',
+    category: 'Obscure Facts',
+    sourceName: 'Vice Daily Drop',
     isLive: false,
   },
 ];
 
 const VALID_CATEGORIES = new Set<TipCategory>([
-  'Missions',
-  'Money',
-  'Combat',
-  'Driving',
+  'Things to Do',
+  'Side Missions',
+  'Hacks & Tricks',
+  'Obscure Facts',
   'Secrets',
-  'News',
+  'Tips',
 ]);
 
 function decodeEntities(input: string): string {
@@ -88,7 +122,7 @@ function decodeEntities(input: string): string {
     .trim();
 }
 
-function parseRss(xml: string, limit = 10): RssItem[] {
+function parseRss(xml: string, bucketHint: TipCategory, limit = 6): RssItem[] {
   const items: RssItem[] = [];
   const matches = xml.matchAll(/<item\b[^>]*>([\s\S]*?)<\/item>/gi);
   for (const m of matches) {
@@ -115,20 +149,31 @@ function parseRss(xml: string, limit = 10): RssItem[] {
       link,
       pubDate: decodeEntities(rawDate),
       source: source || 'Gaming Intel',
+      bucketHint,
     });
     if (items.length >= limit) break;
   }
   return items;
 }
 
-function inferCategory(text: string): TipCategory {
+function inferCategory(text: string, fallback: TipCategory): TipCategory {
   const lower = text.toLowerCase();
-  if (/(money|cash|heist|grind|sell|business|million|rich)/.test(lower)) return 'Money';
-  if (/(stealth|combat|weapon|gun|shoot|police|wanted|cops|armor)/.test(lower)) return 'Combat';
-  if (/(car|drive|drift|bike|boat|jet|vehicle|chase|escape)/.test(lower)) return 'Driving';
-  if (/(secret|easter egg|hidden|collectible|map|location|unlock)/.test(lower)) return 'Secrets';
-  if (/(mission|walkthrough|chapter|guide|boss|gold medal|objective)/.test(lower)) return 'Missions';
-  return 'News';
+  if (/(side mission|side quest|stranger|encounter|bounty|random event)/.test(lower)) {
+    return 'Side Missions';
+  }
+  if (/(hack|glitch|trick|exploit|shortcut|mechanic|fast money|unlimited)/.test(lower)) {
+    return 'Hacks & Tricks';
+  }
+  if (/(fact|detail|missed|easter egg|reference|myth|npc|weird)/.test(lower)) {
+    return 'Obscure Facts';
+  }
+  if (/(things to do|fun|activity|minigame|stunt|explore|club|beach|boat)/.test(lower)) {
+    return 'Things to Do';
+  }
+  if (/(secret|hidden|collectible|unlock|location|map)/.test(lower)) {
+    return 'Secrets';
+  }
+  return fallback;
 }
 
 function extractJson(raw: string): Record<string, unknown> {
@@ -147,57 +192,80 @@ function extractJson(raw: string): Record<string, unknown> {
   }
 }
 
-async function fetchLiveRss(): Promise<RssItem[]> {
-  const seen = new Set<string>();
-  const combined: RssItem[] = [];
-
+async function fetchDiverseRss(): Promise<RssItem[]> {
   const results = await Promise.allSettled(
-    RSS_FEEDS.map(async (url) => {
+    RSS_FEEDS.map(async (feed) => {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 5000);
       try {
-        const res = await fetch(url, {
+        const res = await fetch(feed.url, {
           headers: { 'User-Agent': 'Mozilla/5.0 (compatible; GTA6Copilot/1.0)' },
           signal: controller.signal,
         });
         if (!res.ok) return [];
         const xml = await res.text();
-        return parseRss(xml, 10);
+        return parseRss(xml, feed.bucketHint, 5);
       } finally {
         clearTimeout(timer);
       }
     })
   );
 
-  for (const r of results) {
-    if (r.status !== 'fulfilled') continue;
-    for (const item of r.value) {
-      const key = item.title.toLowerCase().slice(0, 48);
+  // Round-robin interleave across the 4 feeds so every batch is guaranteed diverse!
+  const buckets = results.map((r) => (r.status === 'fulfilled' ? r.value : []));
+  const seen = new Set<string>();
+  const interleaved: RssItem[] = [];
+
+  for (let row = 0; row < 5; row++) {
+    for (const bucket of buckets) {
+      const item = bucket[row];
+      if (!item) continue;
+      const key = item.title.toLowerCase().slice(0, 44);
       if (seen.has(key)) continue;
       seen.add(key);
-      combined.push(item);
+      interleaved.push(item);
     }
   }
-  return combined.slice(0, 14);
+
+  return interleaved.slice(0, 14);
 }
 
-async function distillTipsWithGemini(
+/**
+ * Uses gemini-3.5-flash-lite first (~500 free RPD!) so daily feed refreshes
+ * preserve the user's ~20 daily gemini-4-hydrogen calls strictly for screenshot/video analysis.
+ */
+async function curateDailyDropWithGemini(
   apiKey: string,
   rssItems: RssItem[],
   platform: string
 ): Promise<{ tips: GameTip[]; modelUsed: string } | null> {
-  const models = ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite'];
-  const headlines = rssItems
-    .slice(0, 10)
-    .map((it, idx) => `[${idx}] "${it.title}" — ${it.source} (${it.pubDate || 'recent'})`)
+  const models = ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-4-hydrogen'];
+  const todayLabel = new Date().toLocaleDateString('en-US', {
+    weekday: 'long',
+    month: 'short',
+    day: 'numeric',
+  });
+
+  const articlesBlock = rssItems
+    .slice(0, 12)
+    .map(
+      (it, idx) =>
+        `[${idx}] (${it.bucketHint}) "${it.title}" — ${it.source} (${it.pubDate || 'recent'})`
+    )
     .join('\n');
 
   const prompt = [
-    `You are Vice Co-Pilot curating today's freshest, spoiler-free GTA 6 gameplay tips for friends playing on ${platform}.`,
-    'Latest live GTA 6 guide & tips headlines:',
-    headlines,
-    'Distill 5 punchy, genuinely useful, spoiler-free GTA 6 tips inspired by these latest articles and current gameplay tricks (1-2 crisp sentences each).',
-    'Return ONLY valid JSON (no markdown fences): {"tips":[{"title":"...","summary":"...","category":"Missions|Money|Combat|Driving|Secrets|News","sourceIndex":0}]}',
+    `You are Vice Co-Pilot curating today's (${todayLabel}) Daily Vice Drop for a group of friends playing GTA 6 on ${platform}.`,
+    'Do NOT just write boring combat tips! Make it an exciting, varied mix of:',
+    '- Things to Do (wild free-roam ideas, stunts, minigames, squad chaos)',
+    '- Side Missions (hidden encounters, quirky optional jobs)',
+    '- Hacks & Tricks (clever mechanics, shortcuts, money tricks)',
+    '- Obscure Facts (tiny world details, Easter eggs, wild NPC behavior)',
+    '- Secrets & Tips',
+    'Base each card on one of these live articles fetched today (cite its sourceIndex so players can click through to read the full article):',
+    articlesBlock,
+    'Return ONLY valid JSON (no markdown fences) with 6 varied cards covering at least 4 different categories:',
+    '{"tips":[{"title":"Catchy 5-9 word title","summary":"Fun, concrete 1-2 sentence spoiler-free teaser explaining what to try or look for in-game","category":"Things to Do|Side Missions|Hacks & Tricks|Obscure Facts|Secrets|Tips","sourceIndex":0}]}',
   ].join('\n\n');
 
   for (const modelId of models) {
@@ -211,7 +279,7 @@ async function distillTipsWithGemini(
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             contents: [{ role: 'user', parts: [{ text: prompt }] }],
-            generationConfig: { temperature: 0.55, maxOutputTokens: 900 },
+            generationConfig: { temperature: 0.65, maxOutputTokens: 1100 },
           }),
         }
       );
@@ -244,23 +312,26 @@ async function distillTipsWithGemini(
             ? entry.sourceIndex
             : i % rssItems.length;
         const src = rssItems[srcIdx];
-        const rawCat = typeof entry.category === 'string' ? (entry.category.trim() as TipCategory) : null;
+        const rawCat =
+          typeof entry.category === 'string' ? (entry.category.trim() as TipCategory) : null;
         const category =
-          rawCat && VALID_CATEGORIES.has(rawCat) ? rawCat : inferCategory(`${title} ${summary}`);
+          rawCat && VALID_CATEGORIES.has(rawCat)
+            ? rawCat
+            : inferCategory(`${title} ${summary}`, src?.bucketHint || 'Tips');
 
         mapped.push({
-          id: `ai_${Date.now()}_${i}`,
+          id: `daily_${new Date().toISOString().slice(0, 10)}_${i}_${title.slice(0, 12).replace(/\W+/g, '').toLowerCase()}`,
           title,
           summary,
           category,
-          sourceName: src?.source || 'Vice Intel',
+          sourceName: src?.source || 'Vice Daily Drop',
           sourceUrl: src?.link,
           publishedAt: src?.pubDate || undefined,
           isLive: true,
         });
       }
 
-      if (mapped.length >= 2) {
+      if (mapped.length >= 3) {
         return { tips: mapped.slice(0, 6), modelUsed: modelId };
       }
     } catch {
@@ -279,18 +350,19 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
   const refresh = req.query?.refresh === '1';
   const platform = typeof req.query?.platform === 'string' ? req.query.platform : 'PS5';
 
+  // Edge cache for 2 hours so daily visits are instant and preserve API quota
   res.setHeader(
     'Cache-Control',
-    refresh ? 'no-store' : 'public, s-maxage=1800, stale-while-revalidate=3600'
+    refresh ? 'no-store' : 'public, s-maxage=7200, stale-while-revalidate=14400'
   );
 
-  const rssItems = await fetchLiveRss();
+  const rssItems = await fetchDiverseRss();
 
   if (rssItems.length === 0) {
     res.status(200).json({
       tips: FALLBACK_TIPS,
       fetchedAt: Date.now(),
-      poweredBy: 'Vice Field Manual',
+      poweredBy: 'Vice Daily Drop',
       liveFeedCount: 0,
     });
     return;
@@ -298,12 +370,12 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
 
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (apiKey) {
-    const digested = await distillTipsWithGemini(apiKey, rssItems, platform);
+    const digested = await curateDailyDropWithGemini(apiKey, rssItems, platform);
     if (digested) {
       res.status(200).json({
         tips: digested.tips,
         fetchedAt: Date.now(),
-        poweredBy: `Live Web + ${digested.modelUsed}`,
+        poweredBy: `Daily Live Web + ${digested.modelUsed}`,
         liveFeedCount: rssItems.length,
       });
       return;
@@ -313,8 +385,8 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
   const tips: GameTip[] = rssItems.slice(0, 6).map((item, idx) => ({
     id: `rss_${idx}_${item.title.slice(0, 18).replace(/\W+/g, '').toLowerCase()}`,
     title: item.title,
-    summary: `Fresh GTA 6 intel from ${item.source}. Tap Full Guide for details or drop a screenshot below for tailored step-by-step help.`,
-    category: inferCategory(item.title),
+    summary: `Featured in ${item.source} — tap Read Article for the full ${item.bucketHint.toLowerCase()} breakdown.`,
+    category: inferCategory(item.title, item.bucketHint),
     sourceName: item.source,
     sourceUrl: item.link,
     publishedAt: item.pubDate || undefined,
@@ -324,7 +396,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
   res.status(200).json({
     tips,
     fetchedAt: Date.now(),
-    poweredBy: 'Live GTA 6 Guide Feed',
+    poweredBy: 'Live GTA 6 Discovery Feed',
     liveFeedCount: rssItems.length,
   });
 }
