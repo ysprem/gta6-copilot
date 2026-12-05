@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { FrameAnnotator } from './components/FrameAnnotator';
+import { LatestTipsBanner } from './components/LatestTipsBanner';
 import { SettingsModal } from './components/SettingsModal';
 import { TacticalBriefCard } from './components/TacticalBriefCard';
 import {
@@ -352,6 +353,9 @@ export function App() {
           </button>
         </div>
       </header>
+
+      {/* Live Latest GTA 6 Tips Banner (fresh on every visit) */}
+      <LatestTipsBanner platform={settings.platform} />
 
       {/* Main Two-Column Couch/Studio Workspace */}
       <main className="workspace">

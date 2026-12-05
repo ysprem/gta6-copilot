@@ -107,3 +107,24 @@ export interface AnalyzeApiResponse {
   sources?: GroundingSource[];
   error?: string;
 }
+
+export type TipCategory = 'Missions' | 'Money' | 'Combat' | 'Driving' | 'Secrets' | 'News';
+
+export interface GameTip {
+  id: string;
+  title: string;
+  summary: string;
+  category: TipCategory;
+  sourceName: string;
+  sourceUrl?: string;
+  publishedAt?: string;
+  isLive: boolean;
+}
+
+export interface LiveTipsResponse {
+  tips: GameTip[];
+  fetchedAt: number;
+  poweredBy: string;
+  liveFeedCount: number;
+}
+
