@@ -143,7 +143,7 @@ function buildSystemPrompt(platform: Platform, spoilerLevel: SpoilerLevel): stri
     'Honesty rule: Never invent fake mission titles or fake character twists. Stick to what is visible on screen, verified GTA 6 mechanics, and any live guide context provided.',
     PLATFORM_CONTROLS[platform],
     SPOILER_DIRECTIVES[spoilerLevel],
-    'Keep every sentence punchy and glanceable from across a living room.',
+    'Keep every sentence punchy, under 300 words total, and glanceable from across a living room.',
   ].join('\n\n');
 }
 
@@ -190,7 +190,7 @@ function buildUserPrompt(
     circleNote,
     liveBlock,
     `Player Question: "${question}"`,
-    'Respond ONLY with a valid JSON object matching this exact schema (no markdown code fences, no extra prose):',
+    'Respond ONLY with a compact valid JSON object matching this exact schema (no markdown code fences, no extra prose, keep steps to 3-4 concise items):',
     JSON.stringify(
       {
         missionTitle: 'Mission name visible on HUD, or short descriptive topic title',
@@ -219,6 +219,63 @@ function buildUserPrompt(
     .join('\n\n');
 }
 
+function unescapeJsonString(val: string): string {
+  try {
+    return JSON.parse(`"${val}"`) as string;
+  } catch {
+    return val.replace(/\\n/g, ' ').replace(/\\"/g, '"').replace(/\\\\/g, '\\').trim();
+  }
+}
+
+function extractStringField(src: string, key: string): string | undefined {
+  const re = new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`);
+  const match = src.match(re);
+  return match ? unescapeJsonString(match[1]) : undefined;
+}
+
+function recoverPartialJson(candidate: string): Record<string, unknown> | null {
+  const missionTitle = extractStringField(candidate, 'missionTitle');
+  const immediateAction = extractStringField(candidate, 'immediateAction');
+  const locationHint = extractStringField(candidate, 'locationHint');
+  const hudReadout = extractStringField(candidate, 'hudReadout');
+  const proTip = extractStringField(candidate, 'proTip');
+  const goldRequirement = extractStringField(candidate, 'goldRequirement');
+  const searchQuery = extractStringField(candidate, 'searchQuery');
+
+  const steps: TacticalStep[] = [];
+  const stepRegex =
+    /\{\s*"title"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"detail"\s*:\s*"((?:[^"\\]|\\.)*)"(?:\s*,\s*"controls"\s*:\s*\[([^\]]*)\])?/g;
+  for (const m of candidate.matchAll(stepRegex)) {
+    const title = unescapeJsonString(m[1]);
+    const detail = unescapeJsonString(m[2]);
+    const controls = m[3]
+      ? Array.from(m[3].matchAll(/"((?:[^"\\]|\\.)*)"/g)).map((c) => unescapeJsonString(c[1]))
+      : undefined;
+    if (title || detail) {
+      steps.push({
+        title: title || 'Next Step',
+        detail: detail || title,
+        controls: controls && controls.length > 0 ? controls : undefined,
+      });
+    }
+  }
+
+  if (!missionTitle && !immediateAction && steps.length === 0) {
+    return null;
+  }
+
+  return {
+    missionTitle,
+    locationHint,
+    hudReadout,
+    immediateAction,
+    steps,
+    proTip,
+    goldRequirement,
+    searchQuery,
+  };
+}
+
 function extractJson(raw: string): Record<string, unknown> {
   const trimmed = raw.trim();
   const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
@@ -229,9 +286,29 @@ function extractJson(raw: string): Record<string, unknown> {
     const start = candidate.indexOf('{');
     const end = candidate.lastIndexOf('}');
     if (start !== -1 && end > start) {
-      return JSON.parse(candidate.slice(start, end + 1)) as Record<string, unknown>;
+      try {
+        return JSON.parse(candidate.slice(start, end + 1)) as Record<string, unknown>;
+      } catch {
+        // Fall through to partial JSON recovery
+      }
     }
+    const recovered = recoverPartialJson(candidate);
+    if (recovered) return recovered;
     throw new Error('Model returned an unexpected format. Please try analyzing again.');
+  }
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -242,17 +319,31 @@ async function runOpenRouter(params: {
   userText: string;
   frames: string[];
   isFollowUp: boolean;
+  deadlineMs: number;
 }): Promise<{ text: string; modelUsed: string; sources: GroundingSource[] }> {
-  const { apiKey, requestedModel, systemInstruction, userText, frames, isFollowUp } = params;
+  const { apiKey, requestedModel, systemInstruction, userText, frames, isFollowUp, deadlineMs } =
+    params;
   const hasImages = frames.length > 0;
 
-  const defaultChain = hasImages
-    ? ['nvidia/nemotron-3.5-super-vl:free', 'google/gemma-4-31b-it:free', 'openrouter/free']
-    : ['openrouter/free', 'nvidia/nemotron-3.5-super-vl:free', 'google/gemma-4-31b-it:free'];
-
-  const chain = isOpenRouterModel(requestedModel)
-    ? [requestedModel, ...defaultChain.filter((m) => m !== requestedModel)]
-    : defaultChain;
+  // Keep chains short (max 2 models) with per-model timeouts so slow free queues
+  // never exhaust Vercel's function timeout before cross-provider fallback can run.
+  let chain: string[];
+  if (hasImages) {
+    if (isOpenRouterModel(requestedModel) && requestedModel !== 'openrouter/free') {
+      chain = [requestedModel, 'openrouter/free'];
+    } else {
+      chain = ['nvidia/nemotron-3.5-super-vl:free', 'openrouter/free'];
+    }
+  } else {
+    chain = isOpenRouterModel(requestedModel)
+      ? [
+          requestedModel,
+          ...['openrouter/free', 'nvidia/nemotron-3.5-super-vl:free'].filter(
+            (m) => m !== requestedModel
+          ),
+        ].slice(0, 2)
+      : ['openrouter/free', 'nvidia/nemotron-3.5-super-vl:free'];
+  }
 
   const userContent = hasImages
     ? [
@@ -267,25 +358,33 @@ async function runOpenRouter(params: {
   let lastError = 'OpenRouter request failed.';
 
   for (const modelId of chain) {
+    const remaining = deadlineMs - Date.now();
+    if (remaining < 4000) break;
+    const timeoutMs = Math.min(hasImages ? 16000 : 18000, remaining - 1000);
+
     try {
-      const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-          'HTTP-Referer': 'https://gta6-copilot.vercel.app',
-          'X-Title': 'GTA 6 Co-Pilot',
+      const res = await fetchWithTimeout(
+        'https://openrouter.ai/api/v1/chat/completions',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${apiKey}`,
+            'HTTP-Referer': 'https://gta6-copilot.vercel.app',
+            'X-Title': 'GTA 6 Co-Pilot',
+          },
+          body: JSON.stringify({
+            model: modelId,
+            messages: [
+              { role: 'system', content: systemInstruction },
+              { role: 'user', content: userContent },
+            ],
+            temperature: 0.3,
+            max_tokens: isFollowUp ? 700 : 2400,
+          }),
         },
-        body: JSON.stringify({
-          model: modelId,
-          messages: [
-            { role: 'system', content: systemInstruction },
-            { role: 'user', content: userContent },
-          ],
-          temperature: 0.35,
-          max_tokens: isFollowUp ? 512 : 1200,
-        }),
-      });
+        timeoutMs
+      );
 
       const data = (await res.json().catch(() => ({}))) as OpenRouterRawResponse;
       if (!res.ok) {
@@ -315,7 +414,11 @@ async function runOpenRouter(params: {
         sources: [],
       };
     } catch (err) {
-      lastError = err instanceof Error ? err.message : 'Network error reaching OpenRouter.';
+      if (err instanceof Error && err.name === 'AbortError') {
+        lastError = `${modelId} timed out after ${Math.round(timeoutMs / 1000)}s`;
+      } else {
+        lastError = err instanceof Error ? err.message : 'Network error reaching OpenRouter.';
+      }
     }
   }
 
@@ -330,6 +433,7 @@ async function runGemini(params: {
   frames: string[];
   isFollowUp: boolean;
   enableSearchGrounding: boolean;
+  deadlineMs: number;
 }): Promise<{ text: string; modelUsed: string; sources: GroundingSource[] }> {
   const {
     apiKey,
@@ -339,11 +443,13 @@ async function runGemini(params: {
     frames,
     isFollowUp,
     enableSearchGrounding,
+    deadlineMs,
   } = params;
 
+  // When Gemini is acting as fallback for an OpenRouter request, try faster flash first
   const models = GEMINI_CHAIN[requestedModel] ?? [
-    'gemini-4-hydrogen',
     'gemini-3.8-flash',
+    'gemini-4-hydrogen',
     'gemini-3.5-flash-lite',
   ];
 
@@ -354,17 +460,26 @@ async function runGemini(params: {
   let lastError = 'Gemini API request failed.';
 
   for (const modelId of models) {
+    const remaining = deadlineMs - Date.now();
+    if (remaining < 4000) break;
+    const timeoutMs = Math.min(20000, remaining - 1000);
+
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
       modelId
     )}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
+    const generationConfig: Record<string, unknown> = {
+      temperature: 0.3,
+      maxOutputTokens: isFollowUp ? 600 : 1800,
+    };
+    if (!isFollowUp && !enableSearchGrounding) {
+      generationConfig.responseMimeType = 'application/json';
+    }
+
     const body: Record<string, unknown> = {
       system_instruction: { parts: [{ text: systemInstruction }] },
       contents: [{ role: 'user', parts: [...imageParts, { text: userText }] }],
-      generationConfig: {
-        temperature: 0.35,
-        maxOutputTokens: isFollowUp ? 512 : 1200,
-      },
+      generationConfig,
     };
 
     if (enableSearchGrounding) {
@@ -372,11 +487,15 @@ async function runGemini(params: {
     }
 
     try {
-      const upstream = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
+      const upstream = await fetchWithTimeout(
+        endpoint,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        },
+        timeoutMs
+      );
 
       const data = (await upstream.json().catch(() => ({}))) as GeminiRawResponse;
       if (!upstream.ok) {
@@ -409,7 +528,11 @@ async function runGemini(params: {
 
       return { text, modelUsed: modelId, sources };
     } catch (err) {
-      lastError = err instanceof Error ? err.message : 'Network error reaching Gemini.';
+      if (err instanceof Error && err.name === 'AbortError') {
+        lastError = `${modelId} timed out after ${Math.round(timeoutMs / 1000)}s`;
+      } else {
+        lastError = err instanceof Error ? err.message : 'Network error reaching Gemini.';
+      }
     }
   }
 
@@ -457,6 +580,9 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
   const requestedModel: string =
     payload.model || (openRouterKey ? 'openrouter/free' : 'gemini-4-hydrogen');
 
+  // Keep total execution well within Vercel's 60s maxDuration so we always return clean JSON
+  const deadlineMs = Date.now() + 52000;
+
   const liveHints =
     !payload.followUpContext && question.length >= 6
       ? await fetchLiveGuideHints(question)
@@ -482,6 +608,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
         userText,
         frames,
         isFollowUp,
+        deadlineMs: geminiKey ? Math.min(deadlineMs, Date.now() + 28000) : deadlineMs,
       })
     );
     if (geminiKey) {
@@ -494,6 +621,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
           frames,
           isFollowUp,
           enableSearchGrounding: Boolean(payload.enableSearchGrounding),
+          deadlineMs,
         })
       );
     }
@@ -508,6 +636,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
           frames,
           isFollowUp,
           enableSearchGrounding: Boolean(payload.enableSearchGrounding),
+          deadlineMs: openRouterKey ? Math.min(deadlineMs, Date.now() + 28000) : deadlineMs,
         })
       );
     }
@@ -520,6 +649,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
           userText,
           frames,
           isFollowUp,
+          deadlineMs,
         })
       );
     }

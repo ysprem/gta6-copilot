@@ -262,7 +262,8 @@ export function App() {
             model: settings.model,
             enableSearchGrounding: settings.enableSearchGrounding,
           },
-          settings.userApiKey
+          settings.userApiKey,
+          serverKeyConfigured
         );
 
         if (!result.brief) {
@@ -298,7 +299,7 @@ export function App() {
         setIsAnalyzing(false);
       }
     },
-    [activeFrameIndex, frames, isAnalyzing, question, settings, strokes]
+    [activeFrameIndex, frames, isAnalyzing, question, serverKeyConfigured, settings, strokes]
   );
 
   const handleAnalyzeForm = (e: React.FormEvent) => {
@@ -351,7 +352,8 @@ export function App() {
             immediateAction: activeBrief.immediateAction,
           },
         },
-        settings.userApiKey
+        settings.userApiKey,
+        serverKeyConfigured
       );
 
       if (res.followUpAnswer) {

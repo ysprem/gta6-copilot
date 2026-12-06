@@ -4,7 +4,7 @@
   "framework": "vite",
   "functions": {
     "api/*.ts": {
-      "maxDuration": 45
+      "maxDuration": 60
     }
   },
   "rewrites": [

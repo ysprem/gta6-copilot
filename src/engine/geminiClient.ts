@@ -93,8 +93,8 @@ async function callOpenRouterDirect(
           { role: 'system', content: systemInstruction },
           { role: 'user', content: userContent },
         ],
-        temperature: 0.35,
-        max_tokens: payload.followUpContext ? 512 : 1200,
+        temperature: 0.3,
+        max_tokens: payload.followUpContext ? 700 : 2400,
       }),
     });
 
@@ -306,19 +306,29 @@ export async function checkServerStatus(): Promise<{
 
 /**
  * Primary analysis entry point:
- * - If user supplied a browser key: auto-detects sk-or-... (OpenRouter) vs AIza... (Gemini).
+ * - If user supplied a browser key: tries it directly, and if it fails while the
+ *   Vercel server key is active, automatically rescues via `/api/analyze` so a stale
+ *   or depleted local key never breaks the app.
  * - Otherwise calls `/api/analyze` on Vercel (supports OPENROUTER_API_KEY & GEMINI_API_KEY).
  */
 export async function analyzeGameplay(
   payload: AnalyzeRequestPayload,
-  userApiKey: string
+  userApiKey: string,
+  serverKeyConfigured = false
 ): Promise<AnalyzeApiResponse> {
   const trimmedKey = userApiKey.trim();
   if (trimmedKey) {
-    if (isOpenRouterKey(trimmedKey)) {
-      return callOpenRouterDirect(trimmedKey, payload);
+    try {
+      if (isOpenRouterKey(trimmedKey)) {
+        return await callOpenRouterDirect(trimmedKey, payload);
+      }
+      return await callGeminiDirect(trimmedKey, payload);
+    } catch (directErr) {
+      if (!serverKeyConfigured) {
+        throw directErr;
+      }
+      // Fall through to Vercel server proxy when a stale browser key fails
     }
-    return callGeminiDirect(trimmedKey, payload);
   }
 
   const res = await fetch('/api/analyze', {
@@ -327,12 +337,32 @@ export async function analyzeGameplay(
     body: JSON.stringify(payload),
   });
 
-  const data = (await res.json().catch(() => ({}))) as AnalyzeApiResponse;
+  const rawBody = await res.text();
+  let data: AnalyzeApiResponse = { modelUsed: '' };
+  try {
+    data = JSON.parse(rawBody) as AnalyzeApiResponse;
+  } catch {
+    // Non-JSON response (e.g. Vercel 504 timeout or 413 payload error)
+  }
+
   if (!res.ok || data.error) {
-    throw new Error(
-      data.error ||
-        'No API key configured yet. Add OPENROUTER_API_KEY or GEMINI_API_KEY in Vercel, or paste a free key in the API Key drawer.'
-    );
+    if (data.error) {
+      throw new Error(data.error);
+    }
+    if (res.status === 504) {
+      throw new Error(
+        'The free AI model took too long to respond (timeout). Tap Ask Co-Pilot again or pick another model in Settings.'
+      );
+    }
+    if (res.status === 413) {
+      throw new Error('That image or clip was too large. Try a single screenshot instead.');
+    }
+    if (res.status === 503) {
+      throw new Error(
+        'No server API key configured yet. Add OPENROUTER_API_KEY or GEMINI_API_KEY in Vercel, or paste a free key in Settings.'
+      );
+    }
+    throw new Error(`AI request failed (HTTP ${res.status}). Please try again in a moment.`);
   }
   return data;
 }

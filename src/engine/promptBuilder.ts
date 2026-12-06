@@ -93,6 +93,63 @@ export function buildAnalyzeUserPrompt(payload: AnalyzeRequestPayload): string {
     .join('\n\n');
 }
 
+function unescapeJsonString(val: string): string {
+  try {
+    return JSON.parse(`"${val}"`) as string;
+  } catch {
+    return val.replace(/\\n/g, ' ').replace(/\\"/g, '"').replace(/\\\\/g, '\\').trim();
+  }
+}
+
+function extractStringField(src: string, key: string): string | undefined {
+  const re = new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`);
+  const match = src.match(re);
+  return match ? unescapeJsonString(match[1]) : undefined;
+}
+
+function recoverPartialJson(candidate: string): Record<string, unknown> | null {
+  const missionTitle = extractStringField(candidate, 'missionTitle');
+  const immediateAction = extractStringField(candidate, 'immediateAction');
+  const locationHint = extractStringField(candidate, 'locationHint');
+  const hudReadout = extractStringField(candidate, 'hudReadout');
+  const proTip = extractStringField(candidate, 'proTip');
+  const goldRequirement = extractStringField(candidate, 'goldRequirement');
+  const searchQuery = extractStringField(candidate, 'searchQuery');
+
+  const steps: TacticalStep[] = [];
+  const stepRegex =
+    /\{\s*"title"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"detail"\s*:\s*"((?:[^"\\]|\\.)*)"(?:\s*,\s*"controls"\s*:\s*\[([^\]]*)\])?/g;
+  for (const m of candidate.matchAll(stepRegex)) {
+    const title = unescapeJsonString(m[1]);
+    const detail = unescapeJsonString(m[2]);
+    const controls = m[3]
+      ? Array.from(m[3].matchAll(/"((?:[^"\\]|\\.)*)"/g)).map((c) => unescapeJsonString(c[1]))
+      : undefined;
+    if (title || detail) {
+      steps.push({
+        title: title || 'Next Step',
+        detail: detail || title,
+        controls: controls && controls.length > 0 ? controls : undefined,
+      });
+    }
+  }
+
+  if (!missionTitle && !immediateAction && steps.length === 0) {
+    return null;
+  }
+
+  return {
+    missionTitle,
+    locationHint,
+    hudReadout,
+    immediateAction,
+    steps,
+    proTip,
+    goldRequirement,
+    searchQuery,
+  };
+}
+
 export function extractJsonFromModelText(raw: string): Record<string, unknown> {
   const trimmed = raw.trim();
   const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
@@ -104,8 +161,14 @@ export function extractJsonFromModelText(raw: string): Record<string, unknown> {
     const start = candidate.indexOf('{');
     const end = candidate.lastIndexOf('}');
     if (start !== -1 && end > start) {
-      return JSON.parse(candidate.slice(start, end + 1)) as Record<string, unknown>;
+      try {
+        return JSON.parse(candidate.slice(start, end + 1)) as Record<string, unknown>;
+      } catch {
+        // Fall through to partial JSON recovery
+      }
     }
+    const recovered = recoverPartialJson(candidate);
+    if (recovered) return recovered;
     throw new Error('Model returned an unexpected format. Please try analyzing again.');
   }
 }

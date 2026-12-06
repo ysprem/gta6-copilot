@@ -128,17 +128,32 @@ export function SettingsModal({
             className="text-input"
             placeholder={
               serverKeyConfigured
-                ? `Using Vercel server key (${activeProvidersLabel}) — paste to override`
+                ? `Using Vercel server key (${activeProvidersLabel}) — leave blank`
                 : 'sk-or-v1-... (OpenRouter) or AIza... (Gemini)'
             }
             value={settings.userApiKey}
             onChange={(e) => onUpdate({ userApiKey: e.target.value })}
           />
+          {serverKeyConfigured && settings.userApiKey.trim().length > 0 && (
+            <div className="alert setup" style={{ padding: '8px 10px' }}>
+              <span style={{ fontSize: '0.78rem' }}>
+                A saved browser key is overriding your Vercel server key.
+              </span>
+              <button
+                type="button"
+                id="btn-clear-browser-key"
+                className="btn btn-paper btn-sm"
+                onClick={() => onUpdate({ userApiKey: '' })}
+              >
+                Use Server Key
+              </button>
+            </div>
+          )}
           <p style={{ fontSize: '0.78rem', color: 'var(--ink-secondary)', lineHeight: 1.45 }}>
             {serverKeyConfigured ? (
               <>
-                <strong>Server key active ({activeProvidersLabel})!</strong> Friends using this URL
-                don’t need to enter any key.
+                <strong>Server key active ({activeProvidersLabel})!</strong> Leave this box blank
+                to use your Vercel keys automatically.
               </>
             ) : (
               <>

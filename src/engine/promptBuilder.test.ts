@@ -60,4 +60,13 @@ describe('GTA 6 Co-Pilot promptBuilder', () => {
     expect(brief.steps[0].controls).toEqual(['R2', '○']);
     expect(brief.searchQuery).toContain('Keys Escape');
   });
+
+  it('recovers structured fields from truncated JSON without leaking raw braces', () => {
+    const truncated = `{ "missionTitle": "Lose 3-Star Wanted Level", "locationHint": "Vice City streets", "hudReadout": "Text-only tactical query", "immediateAction": "Turn into alleys to break cop line of sight fast.", "steps": [ { "title": "Break line of sight", "detail": "Duck into parking garages.", "controls": ["L2", "R2"] }, { "title": "Leave search`;
+    const parsed = extractJsonFromModelText(truncated);
+    expect(parsed.missionTitle).toBe('Lose 3-Star Wanted Level');
+    expect(parsed.immediateAction).toContain('break cop line of sight');
+    expect(Array.isArray(parsed.steps)).toBe(true);
+    expect((parsed.steps as Array<{ title: string }>)[0].title).toBe('Break line of sight');
+  });
 });
