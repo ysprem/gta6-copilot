@@ -487,7 +487,7 @@ export function App() {
             onClick={() => setActiveTab('trophies')}
           >
             <Award size={15} />
-            <span>PS5 Trophies</span>
+            <span>Trophies</span>
           </button>
           <button
             type="button"
@@ -498,7 +498,7 @@ export function App() {
             onClick={() => setActiveTab('daily')}
           >
             <Flame size={15} />
-            <span>Daily &amp; Squad</span>
+            <span>Daily</span>
           </button>
         </div>
       </nav>

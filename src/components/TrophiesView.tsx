@@ -100,7 +100,7 @@ export function TrophiesView({ onAskCopilot }: TrophiesViewProps) {
               {unlockedCount} / {PS5_TROPHIES.length}
             </div>
             <span style={{ fontSize: '0.74rem', color: 'var(--ink-secondary)' }}>
-              {pct}% tracked
+              {pct}% key trophies
             </span>
           </div>
         </div>

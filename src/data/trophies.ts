@@ -180,7 +180,7 @@ export const PS5_TROPHIES: Ps5Trophy[] = [
     grade: 'Bronze',
     group: 'Crime & Money',
     description: 'Purchase all 8 garage properties.',
-    tip: 'Tip: Completing the Chapter 3 1010 Murals and safehouse laptop secrets unlocks free garages, saving serious cash!',
+    tip: 'Completing the Chapter 3 1010 Murals and safehouse laptop secrets unlocks free garages, saving serious cash!',
   },
   {
     id: 'tr_treat_yo_self',
