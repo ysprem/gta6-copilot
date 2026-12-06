@@ -1,8 +1,11 @@
 import {
+  Award,
+  BookMarked,
   Camera,
   Clock,
   Crosshair,
   Film,
+  Flame,
   Loader2,
   Mic,
   MicOff,
@@ -15,10 +18,12 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { ChaptersView } from './components/ChaptersView';
 import { FrameAnnotator } from './components/FrameAnnotator';
 import { LatestTipsBanner } from './components/LatestTipsBanner';
 import { SettingsModal } from './components/SettingsModal';
 import { TacticalBriefCard } from './components/TacticalBriefCard';
+import { TrophiesView } from './components/TrophiesView';
 import { ViceToolkitCard } from './components/ViceToolkitCard';
 import {
   analyzeGameplay,
@@ -49,15 +54,16 @@ import type {
   TacticalBrief,
 } from './types/copilot';
 
+type AppTab = 'copilot' | 'chapters' | 'trophies' | 'daily';
+
 const QUICK_PROMPTS = [
   'What do I do next?',
-  'How do I reach the circled spot?',
-  'Best stealth route here?',
-  'How do I lose the cops fast?',
-  'Gold medal requirements?',
+  'Any missables or PS5 trophies here?',
+  'Best stealth route?',
 ];
 
 export function App() {
+  const [activeTab, setActiveTab] = useState<AppTab>('copilot');
   const [settings, setSettings] = useState<CopilotSettings>(() => loadSettings());
   const [serverKeyConfigured, setServerKeyConfigured] = useState<boolean>(false);
   const [serverProviders, setServerProviders] = useState<{ openrouter: boolean; gemini: boolean }>({
@@ -81,9 +87,11 @@ export function App() {
     () => loadHistory()[0]?.id ?? null
   );
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const [isListening, setIsListening] = useState<boolean>(false);
 
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const recognitionRef = useRef<{ stop: () => void } | null>(null);
 
   useEffect(() => {
     checkServerStatus().then((res) => {
@@ -115,6 +123,7 @@ export function App() {
     if (!file) return;
     setErrorMessage(null);
     setIsProcessingMedia(true);
+    setActiveTab('copilot');
 
     try {
       if (file.type.startsWith('video/')) {
@@ -137,7 +146,6 @@ export function App() {
     }
   }, []);
 
-  // Global clipboard paste support (Ctrl+V / Cmd+V screenshot straight from console app or PC!)
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
       const items = e.clipboardData?.items;
@@ -166,18 +174,13 @@ export function App() {
       setActiveFrameIndex(0);
       setStrokes([]);
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'NotAllowedError') {
-        // User cancelled screen picker
-      } else {
+      if (!(err instanceof DOMException && err.name === 'NotAllowedError')) {
         setErrorMessage(err instanceof Error ? err.message : 'Screen capture failed.');
       }
     } finally {
       setIsProcessingMedia(false);
     }
   };
-
-  const [isListening, setIsListening] = useState<boolean>(false);
-  const recognitionRef = useRef<{ stop: () => void } | null>(null);
 
   const supportsSpeechInput =
     typeof window !== 'undefined' &&
@@ -194,42 +197,21 @@ export function App() {
       return;
     }
 
-    const SpeechRec = (
-      window as unknown as {
-        SpeechRecognition?: new () => {
-          lang: string;
-          interimResults: boolean;
-          onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
-          onend: () => void;
-          onerror: () => void;
-          start: () => void;
-          stop: () => void;
-        };
-        webkitSpeechRecognition?: new () => {
-          lang: string;
-          interimResults: boolean;
-          onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
-          onend: () => void;
-          onerror: () => void;
-          start: () => void;
-          stop: () => void;
-        };
-      }
-    ).SpeechRecognition ||
-      (
-        window as unknown as {
-          webkitSpeechRecognition?: new () => {
-            lang: string;
-            interimResults: boolean;
-            onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
-            onend: () => void;
-            onerror: () => void;
-            start: () => void;
-            stop: () => void;
-          };
-        }
-      ).webkitSpeechRecognition;
+    type RecInstance = {
+      lang: string;
+      interimResults: boolean;
+      onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
+      onend: () => void;
+      onerror: () => void;
+      start: () => void;
+      stop: () => void;
+    };
 
+    const win = window as unknown as {
+      SpeechRecognition?: new () => RecInstance;
+      webkitSpeechRecognition?: new () => RecInstance;
+    };
+    const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition;
     if (!SpeechRec) return;
 
     const rec = new SpeechRec();
@@ -237,9 +219,7 @@ export function App() {
     rec.interimResults = false;
     rec.onresult = (e) => {
       const transcript = e.results[0]?.[0]?.transcript?.trim();
-      if (transcript) {
-        setQuestion(transcript);
-      }
+      if (transcript) setQuestion(transcript);
     };
     rec.onend = () => setIsListening(false);
     rec.onerror = () => setIsListening(false);
@@ -248,71 +228,90 @@ export function App() {
     rec.start();
   };
 
-  const handleAnalyze = async (e?: React.FormEvent) => {
-    e?.preventDefault();
-    const cleanedQuestion = question.trim();
-    if ((frames.length === 0 && !cleanedQuestion) || isAnalyzing) return;
-    setErrorMessage(null);
-    setIsAnalyzing(true);
+  const runAnalysis = useCallback(
+    async (overrideQuestion?: string, ignoreFrames = false) => {
+      const cleanedQuestion = (overrideQuestion ?? question).trim();
+      const activeFrames = ignoreFrames ? [] : frames;
+      if ((activeFrames.length === 0 && !cleanedQuestion) || isAnalyzing) return;
 
-    try {
-      // Composite any coral circles onto the active frame before uploading
-      const preparedDataUrls =
-        frames.length > 0
-          ? await Promise.all(
-              frames.map((frm, idx) =>
-                idx === activeFrameIndex && strokes.length > 0
-                  ? compositeAnnotatedFrame(frm, strokes)
-                  : Promise.resolve(frm.dataUrl)
+      setErrorMessage(null);
+      setIsAnalyzing(true);
+
+      try {
+        const preparedDataUrls =
+          activeFrames.length > 0
+            ? await Promise.all(
+                activeFrames.map((frm, idx) =>
+                  idx === activeFrameIndex && strokes.length > 0
+                    ? compositeAnnotatedFrame(frm, strokes)
+                    : Promise.resolve(frm.dataUrl)
+                )
               )
-            )
-          : [];
+            : [];
 
-      const result = await analyzeGameplay(
-        {
-          framesBase64: preparedDataUrls.map(stripDataUrlPrefix),
-          frameLabels: frames
-            .map((f) => f.timestampLabel)
-            .filter((t): t is string => Boolean(t)),
-          hasCircleAnnotation: frames.length > 0 && strokes.length > 0,
-          question: cleanedQuestion || 'What should I do next right here?',
-          platform: settings.platform,
-          spoilerLevel: settings.spoilerLevel,
-          model: settings.model,
-          enableSearchGrounding: settings.enableSearchGrounding,
-        },
-        settings.userApiKey
-      );
+        const result = await analyzeGameplay(
+          {
+            framesBase64: preparedDataUrls.map(stripDataUrlPrefix),
+            frameLabels: activeFrames
+              .map((f) => f.timestampLabel)
+              .filter((t): t is string => Boolean(t)),
+            hasCircleAnnotation: activeFrames.length > 0 && strokes.length > 0,
+            question: cleanedQuestion || 'What should I do next right here?',
+            platform: settings.platform,
+            spoilerLevel: settings.spoilerLevel,
+            model: settings.model,
+            enableSearchGrounding: settings.enableSearchGrounding,
+          },
+          settings.userApiKey
+        );
 
-      if (!result.brief) {
-        throw new Error('No tactical briefing returned. Please try again.');
+        if (!result.brief) {
+          throw new Error('No tactical briefing returned. Please try again.');
+        }
+
+        const thumb =
+          preparedDataUrls.length > 0
+            ? await makeSmallThumbnail(preparedDataUrls[activeFrameIndex] ?? preparedDataUrls[0])
+            : '';
+
+        const fullBrief: TacticalBrief = {
+          ...result.brief,
+          id: `brief_${Date.now()}`,
+          createdAt: Date.now(),
+          thumbnailDataUrl: thumb || undefined,
+          followUps: [],
+        };
+
+        setHistory((prev) => {
+          const nextHistory = [fullBrief, ...prev].slice(0, 14);
+          saveHistory(nextHistory);
+          return nextHistory;
+        });
+        setActiveBriefId(fullBrief.id);
+
+        if (settings.handsFreeVoice) {
+          voiceEngine.speak(fullBrief.immediateAction);
+        }
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : 'Analysis failed.');
+      } finally {
+        setIsAnalyzing(false);
       }
+    },
+    [activeFrameIndex, frames, isAnalyzing, question, settings, strokes]
+  );
 
-      const thumb =
-        preparedDataUrls.length > 0
-          ? await makeSmallThumbnail(preparedDataUrls[activeFrameIndex] ?? preparedDataUrls[0])
-          : '';
-      const fullBrief: TacticalBrief = {
-        ...result.brief,
-        id: `brief_${Date.now()}`,
-        createdAt: Date.now(),
-        thumbnailDataUrl: thumb || undefined,
-        followUps: [],
-      };
+  const handleAnalyzeForm = (e: React.FormEvent) => {
+    e.preventDefault();
+    void runAnalysis();
+  };
 
-      const nextHistory = [fullBrief, ...history].slice(0, 14);
-      setHistory(nextHistory);
-      saveHistory(nextHistory);
-      setActiveBriefId(fullBrief.id);
-
-      if (settings.handsFreeVoice) {
-        voiceEngine.speak(fullBrief.immediateAction);
-      }
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Analysis failed.');
-    } finally {
-      setIsAnalyzing(false);
-    }
+  /** Jump from Chapters or PS5 Trophies straight into Co-Pilot and auto-ask */
+  const handleAskFromGuide = (prompt: string) => {
+    setQuestion(prompt);
+    setActiveTab('copilot');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    void runAnalysis(prompt, true);
   };
 
   const activeBrief = history.find((b) => b.id === activeBriefId) ?? null;
@@ -391,7 +390,7 @@ export function App() {
     const sample = buildSampleBrief(settings.platform, settings.spoilerLevel);
     const nextHistory = [sample, ...history.filter((b) => !b.id.startsWith('sample_'))].slice(
       0,
-      12
+      14
     );
     setHistory(nextHistory);
     saveHistory(nextHistory);
@@ -407,7 +406,7 @@ export function App() {
 
   return (
     <div className="app-shell">
-      {/* Header */}
+      {/* Minimal Uncluttered Header */}
       <header className="topbar">
         <div className="brand-lockup">
           <div className="brand-icon" aria-hidden="true">
@@ -415,19 +414,11 @@ export function App() {
           </div>
           <div>
             <h1 className="brand-name">GTA 6 Co-Pilot</h1>
-            <span className="brand-tagline">Vice Tactical Field Companion</span>
+            <span className="brand-tagline">PS5 Trophies · Chapters · Tactical AI</span>
           </div>
         </div>
 
         <div className="topbar-controls">
-          <div
-            className="model-badge"
-            title={hasAnyKey ? 'Ready to analyze' : 'Add a free Gemini key to start'}
-          >
-            <span className={`status-dot ${hasAnyKey ? '' : 'warn'}`} />
-            <span>{settings.model}</span>
-          </div>
-
           <button
             type="button"
             id="btn-toggle-voice"
@@ -439,10 +430,10 @@ export function App() {
             }}
             title={
               settings.handsFreeVoice
-                ? 'Hands-Free Voice ON (auto-reads callouts)'
+                ? 'Hands-Free Voice ON'
                 : 'Hands-Free Voice OFF'
             }
-            aria-label="Toggle hands-free voice callouts"
+            aria-label="Toggle hands-free voice"
           >
             {settings.handsFreeVoice ? <Volume2 size={16} /> : <VolumeX size={16} />}
             <span className="btn-label">Voice</span>
@@ -453,203 +444,242 @@ export function App() {
             id="btn-open-settings"
             className="icon-btn"
             onClick={() => setSettingsOpen(true)}
-            aria-label="API key and model settings"
+            aria-label="AI model and settings"
+            title="AI Engine & API Key"
           >
             <Settings size={16} />
-            <span className="btn-label">API Key</span>
+            <span className="btn-label">Settings</span>
           </button>
         </div>
       </header>
 
-      {/* Live Latest GTA 6 Tips Banner (fresh on every visit) */}
-      <LatestTipsBanner platform={settings.platform} />
+      {/* Clean 4-Tab Primary Navigation */}
+      <nav className="primary-nav-wrap" aria-label="Main sections">
+        <div className="primary-nav" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            id="nav-copilot"
+            aria-selected={activeTab === 'copilot'}
+            className={`nav-tab ${activeTab === 'copilot' ? 'active' : ''}`}
+            onClick={() => setActiveTab('copilot')}
+          >
+            <Crosshair size={15} />
+            <span>Co-Pilot</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id="nav-chapters"
+            aria-selected={activeTab === 'chapters'}
+            className={`nav-tab ${activeTab === 'chapters' ? 'active' : ''}`}
+            onClick={() => setActiveTab('chapters')}
+          >
+            <BookMarked size={15} />
+            <span>Chapters</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id="nav-trophies"
+            aria-selected={activeTab === 'trophies'}
+            className={`nav-tab ${activeTab === 'trophies' ? 'active' : ''}`}
+            onClick={() => setActiveTab('trophies')}
+          >
+            <Award size={15} />
+            <span>PS5 Trophies</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id="nav-daily"
+            aria-selected={activeTab === 'daily'}
+            className={`nav-tab ${activeTab === 'daily' ? 'active' : ''}`}
+            onClick={() => setActiveTab('daily')}
+          >
+            <Flame size={15} />
+            <span>Daily &amp; Squad</span>
+          </button>
+        </div>
+      </nav>
 
-      {/* Main Two-Column Couch/Studio Workspace */}
-      <main className="workspace">
-        {/* Left Column: Capture, Circle Annotator, Platform & Spoiler Controls */}
-        <section className="card card-ink">
-          {statusChecked && !hasAnyKey && (
-            <div className="alert setup">
-              <span>
-                <strong>Free Setup:</strong> Add a $0 Google AI Studio key for{' '}
-                <code>gemini-4-hydrogen</code> (or set <code>GEMINI_API_KEY</code> in Vercel).
-              </span>
-              <button
-                type="button"
-                id="btn-setup-key"
-                className="btn btn-paper btn-sm"
-                onClick={() => setSettingsOpen(true)}
-              >
-                Add Free Key
-              </button>
-            </div>
-          )}
+      {/* TAB 1: FOCUSED CO-PILOT (Capture / Ask + Tactical Brief) */}
+      {activeTab === 'copilot' && (
+        <main className="workspace">
+          <section className="card card-ink">
+            {statusChecked && !hasAnyKey && (
+              <div className="alert setup">
+                <span>
+                  <strong>Setup:</strong> Add a free OpenRouter or Gemini key in Settings.
+                </span>
+                <button
+                  type="button"
+                  id="btn-setup-key"
+                  className="btn btn-paper btn-sm"
+                  onClick={() => setSettingsOpen(true)}
+                >
+                  Open Settings
+                </button>
+              </div>
+            )}
 
-          {/* Platform & Spoiler Shield Strip */}
-          <div className="control-strip">
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-              <span className="field-label">Controls</span>
-              <div className="seg-group" role="group" aria-label="Gaming platform">
-                {(['PS5', 'Xbox', 'PC'] as Platform[]).map((p) => (
-                  <button
-                    key={p}
-                    type="button"
-                    className={`seg-option ${settings.platform === p ? 'active' : ''}`}
-                    onClick={() => updateSettings({ platform: p })}
-                  >
-                    {p}
-                  </button>
-                ))}
+            {/* Compact Platform & Spoiler Strip */}
+            <div className="control-strip">
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                <span className="field-label">Platform</span>
+                <div className="seg-group" role="group" aria-label="Gaming platform">
+                  {(['PS5', 'Xbox', 'PC'] as Platform[]).map((p) => (
+                    <button
+                      key={p}
+                      type="button"
+                      className={`seg-option ${settings.platform === p ? 'active' : ''}`}
+                      onClick={() => updateSettings({ platform: p })}
+                    >
+                      {p}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                <span className="field-label">Spoiler Shield</span>
+                <div className="seg-group" role="group" aria-label="Spoiler shield level">
+                  {(
+                    [
+                      { id: 'nudge', label: 'Nudge', cls: 'shield-nudge' },
+                      { id: 'walkthrough', label: 'Steps', cls: '' },
+                      { id: 'gold', label: '100% Gold', cls: 'shield-gold' },
+                    ] as Array<{ id: SpoilerLevel; label: string; cls: string }>
+                  ).map((lvl) => (
+                    <button
+                      key={lvl.id}
+                      type="button"
+                      className={`seg-option ${
+                        settings.spoilerLevel === lvl.id ? `active ${lvl.cls}` : ''
+                      }`}
+                      onClick={() => updateSettings({ spoilerLevel: lvl.id })}
+                    >
+                      {lvl.label}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
 
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-              <span className="field-label">Spoiler Shield</span>
-              <div className="seg-group" role="group" aria-label="Spoiler shield level">
-                {(
-                  [
-                    { id: 'nudge', label: 'Nudge', cls: 'shield-nudge' },
-                    { id: 'walkthrough', label: 'Steps', cls: '' },
-                    { id: 'gold', label: '100% Gold', cls: 'shield-gold' },
-                  ] as Array<{ id: SpoilerLevel; label: string; cls: string }>
-                ).map((lvl) => (
-                  <button
-                    key={lvl.id}
-                    type="button"
-                    className={`seg-option ${
-                      settings.spoilerLevel === lvl.id ? `active ${lvl.cls}` : ''
-                    }`}
-                    onClick={() => updateSettings({ spoilerLevel: lvl.id })}
-                  >
-                    {lvl.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-
-          {/* Hidden File Inputs */}
-          <input
-            ref={cameraInputRef}
-            type="file"
-            accept="image/*"
-            capture="environment"
-            hidden
-            onChange={(e) => {
-              if (e.target.files) void handleIncomingFiles(e.target.files);
-              e.target.value = '';
-            }}
-          />
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept="image/*,video/*"
-            hidden
-            onChange={(e) => {
-              if (e.target.files) void handleIncomingFiles(e.target.files);
-              e.target.value = '';
-            }}
-          />
-
-          {/* Capture Dropzone OR Active Annotator */}
-          {frames.length === 0 ? (
-            <div
-              className={`capture-dropzone ${isDragging ? 'dragging' : ''}`}
-              onDragOver={(e) => {
-                e.preventDefault();
-                setIsDragging(true);
-              }}
-              onDragLeave={() => setIsDragging(false)}
-              onDrop={(e) => {
-                e.preventDefault();
-                setIsDragging(false);
-                if (e.dataTransfer.files) void handleIncomingFiles(e.dataTransfer.files);
-              }}
-            >
-              {isProcessingMedia ? (
-                <>
-                  <Loader2 size={30} className="spinner" color="var(--coral)" />
-                  <strong>Extracting crisp keyframes…</strong>
-                </>
-              ) : (
-                <>
-                  <Film size={32} color="var(--ink-secondary)" strokeWidth={1.7} />
-                  <div>
-                    <strong style={{ fontSize: '1.02rem', display: 'block', marginBottom: 4 }}>
-                      Snap your TV, drop a screenshot, or upload a clip
-                    </strong>
-                    <span style={{ fontSize: '0.84rem', color: 'var(--ink-secondary)' }}>
-                      Supports JPG/PNG, MP4/MOV clips (auto-extracts 5 keyframes), or{' '}
-                      <strong>Ctrl+V</strong> paste.
-                    </span>
-                  </div>
-
-                  <div className="capture-actions">
-                    <button
-                      type="button"
-                      id="btn-snap-tv"
-                      className="btn btn-coral"
-                      onClick={() => cameraInputRef.current?.click()}
-                    >
-                      <Camera size={17} />
-                      <span>Snap TV</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      id="btn-upload-media"
-                      className="btn btn-paper"
-                      onClick={() => fileInputRef.current?.click()}
-                    >
-                      <Upload size={17} />
-                      <span>Screenshot / Video</span>
-                    </button>
-
-                    {supportsScreenCapture && (
-                      <button
-                        type="button"
-                        id="btn-grab-screen"
-                        className="btn btn-ghost"
-                        onClick={handleLiveScreenGrab}
-                      >
-                        <Monitor size={16} />
-                        <span>Grab Window</span>
-                      </button>
-                    )}
-                  </div>
-                </>
-              )}
-            </div>
-          ) : (
-            <FrameAnnotator
-              frames={frames}
-              activeFrameIndex={activeFrameIndex}
-              strokes={strokes}
-              onSelectFrame={(idx) => {
-                setActiveFrameIndex(idx);
-                setStrokes([]);
-              }}
-              onChangeStrokes={setStrokes}
-              onClearMedia={() => {
-                setFrames([]);
-                setStrokes([]);
-                setActiveFrameIndex(0);
+            <input
+              ref={cameraInputRef}
+              type="file"
+              accept="image/*"
+              capture="environment"
+              hidden
+              onChange={(e) => {
+                if (e.target.files) void handleIncomingFiles(e.target.files);
+                e.target.value = '';
               }}
             />
-          )}
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*,video/*"
+              hidden
+              onChange={(e) => {
+                if (e.target.files) void handleIncomingFiles(e.target.files);
+                e.target.value = '';
+              }}
+            />
 
-          {/* Question Input + Voice Mic + Quick Chips */}
-          <form onSubmit={handleAnalyze} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              <span className="field-label">
-                Ask Anything — With or Without a Screenshot
-              </span>
+            {frames.length === 0 ? (
+              <div
+                className={`capture-dropzone ${isDragging ? 'dragging' : ''}`}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setIsDragging(true);
+                }}
+                onDragLeave={() => setIsDragging(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setIsDragging(false);
+                  if (e.dataTransfer.files) void handleIncomingFiles(e.dataTransfer.files);
+                }}
+              >
+                {isProcessingMedia ? (
+                  <>
+                    <Loader2 size={28} className="spinner" color="var(--coral)" />
+                    <strong>Extracting keyframes…</strong>
+                  </>
+                ) : (
+                  <>
+                    <Film size={28} color="var(--ink-secondary)" strokeWidth={1.7} />
+                    <div>
+                      <strong style={{ fontSize: '0.98rem', display: 'block', marginBottom: 3 }}>
+                        Snap your TV or drop a clip
+                      </strong>
+                      <span style={{ fontSize: '0.82rem', color: 'var(--ink-secondary)' }}>
+                        Optional — or just ask a question below.
+                      </span>
+                    </div>
+
+                    <div className="capture-actions">
+                      <button
+                        type="button"
+                        id="btn-snap-tv"
+                        className="btn btn-coral btn-sm"
+                        onClick={() => cameraInputRef.current?.click()}
+                      >
+                        <Camera size={16} />
+                        <span>Snap TV</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        id="btn-upload-media"
+                        className="btn btn-paper btn-sm"
+                        onClick={() => fileInputRef.current?.click()}
+                      >
+                        <Upload size={16} />
+                        <span>Photo / Video</span>
+                      </button>
+
+                      {supportsScreenCapture && (
+                        <button
+                          type="button"
+                          id="btn-grab-screen"
+                          className="btn btn-ghost btn-sm"
+                          onClick={handleLiveScreenGrab}
+                        >
+                          <Monitor size={15} />
+                          <span>Window</span>
+                        </button>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+            ) : (
+              <FrameAnnotator
+                frames={frames}
+                activeFrameIndex={activeFrameIndex}
+                strokes={strokes}
+                onSelectFrame={(idx) => {
+                  setActiveFrameIndex(idx);
+                  setStrokes([]);
+                }}
+                onChangeStrokes={setStrokes}
+                onClearMedia={() => {
+                  setFrames([]);
+                  setStrokes([]);
+                  setActiveFrameIndex(0);
+                }}
+              />
+            )}
+
+            <form onSubmit={handleAnalyzeForm} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               <div style={{ display: 'flex', gap: 8 }}>
                 <input
                   id="input-question"
                   type="text"
                   className="text-input"
-                  placeholder="e.g. Best early car? or How do I clear this room?"
+                  placeholder="Ask about a mission, trophy, or circled spot..."
                   value={question}
                   onChange={(e) => setQuestion(e.target.value)}
                 />
@@ -660,186 +690,168 @@ export function App() {
                     className={`icon-btn ${isListening ? 'active' : ''}`}
                     style={{ height: 44, width: 44, padding: 0 }}
                     onClick={handleToggleMic}
-                    title={isListening ? 'Stop listening' : 'Speak your question'}
+                    title={isListening ? 'Stop listening' : 'Speak question'}
                     aria-label="Speak your question"
                   >
                     {isListening ? <MicOff size={18} /> : <Mic size={18} />}
                   </button>
                 )}
               </div>
-            </div>
 
-            <div className="chip-row">
-              {QUICK_PROMPTS.map((chip) => (
-                <button
-                  key={chip}
-                  type="button"
-                  className="prompt-chip"
-                  onClick={() => setQuestion(chip)}
-                >
-                  {chip}
-                </button>
-              ))}
-            </div>
-
-            {errorMessage && (
-              <div className="alert error" role="alert">
-                {errorMessage}
+              <div className="chip-row">
+                {QUICK_PROMPTS.map((chip) => (
+                  <button
+                    key={chip}
+                    type="button"
+                    className="prompt-chip"
+                    onClick={() => setQuestion(chip)}
+                  >
+                    {chip}
+                  </button>
+                ))}
               </div>
-            )}
 
-            <button
-              type="submit"
-              id="btn-analyze"
-              className="btn btn-coral btn-block"
-              disabled={(frames.length === 0 && !question.trim()) || isAnalyzing || isProcessingMedia}
-            >
-              {isAnalyzing ? (
-                <>
-                  <Loader2 size={18} className="spinner" />
-                  <span>Analyzing with {settings.model}…</span>
-                </>
-              ) : (
-                <>
-                  <Sparkles size={18} />
-                  <span>
-                    {frames.length > 1
-                      ? `Analyze ${frames.length} Video Keyframes`
-                      : frames.length === 1 && strokes.length > 0
-                        ? 'Analyze Circled Spot'
-                        : frames.length === 1
-                          ? 'Get Mission Tactics'
-                          : 'Ask Vice Co-Pilot'}
-                  </span>
-                </>
+              {errorMessage && (
+                <div className="alert error" role="alert">
+                  {errorMessage}
+                </div>
               )}
-            </button>
-          </form>
-        </section>
 
-        {/* Right Column: Tactical Brief, Couch Toolkit & Mission Log */}
-        <section style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-          <div className="card">
-            {activeBrief ? (
-              <TacticalBriefCard
-                key={activeBrief.id}
-                brief={activeBrief}
-                isAskingFollowUp={isAskingFollowUp}
-                canAskFollowUp={!activeBrief.id.startsWith('sample_')}
-                onAskFollowUp={handleAskFollowUp}
-              />
-            ) : (
-              <div className="empty-brief">
-                <Crosshair size={36} color="var(--teal)" strokeWidth={1.6} />
-                <div>
-                  <h2 className="section-heading">Ready on Second Screen</h2>
-                  <p
-                    style={{
-                      color: 'var(--ink-secondary)',
-                      fontSize: '0.9rem',
-                      lineHeight: 1.55,
-                      maxWidth: '38ch',
-                      marginTop: 6,
+              <button
+                type="submit"
+                id="btn-analyze"
+                className="btn btn-coral btn-block"
+                disabled={(frames.length === 0 && !question.trim()) || isAnalyzing || isProcessingMedia}
+              >
+                {isAnalyzing ? (
+                  <>
+                    <Loader2 size={18} className="spinner" />
+                    <span>Thinking…</span>
+                  </>
+                ) : (
+                  <>
+                    <Sparkles size={18} />
+                    <span>
+                      {frames.length > 1
+                        ? `Analyze ${frames.length} Keyframes`
+                        : frames.length === 1 && strokes.length > 0
+                          ? 'Analyze Circled Spot'
+                          : frames.length === 1
+                            ? 'Get Mission Tactics'
+                            : 'Ask Co-Pilot'}
+                    </span>
+                  </>
+                )}
+              </button>
+            </form>
+          </section>
+
+          {/* Right Column: Tactical Brief + Compact Mission Log */}
+          <section style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+            <div className="card">
+              {activeBrief ? (
+                <TacticalBriefCard
+                  key={activeBrief.id}
+                  brief={activeBrief}
+                  isAskingFollowUp={isAskingFollowUp}
+                  canAskFollowUp={!activeBrief.id.startsWith('sample_')}
+                  onAskFollowUp={handleAskFollowUp}
+                />
+              ) : (
+                <div className="empty-brief">
+                  <Crosshair size={34} color="var(--teal)" strokeWidth={1.6} />
+                  <div>
+                    <h2 className="section-heading">Ready on Second Screen</h2>
+                    <p
+                      style={{
+                        color: 'var(--ink-secondary)',
+                        fontSize: '0.88rem',
+                        lineHeight: 1.55,
+                        maxWidth: '36ch',
+                        marginTop: 6,
+                      }}
+                    >
+                      Snap your TV, ask a question, or tap any item in <strong>Chapters</strong> or{' '}
+                      <strong>PS5 Trophies</strong> for instant spoiler-safe help.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    id="btn-preview-sample"
+                    className="btn btn-paper btn-sm"
+                    onClick={handleLoadSample}
+                  >
+                    <Sparkles size={15} />
+                    <span>Preview Sample Brief</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {history.length > 0 && (
+              <div className="card">
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <span className="field-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <Clock size={13} />
+                    Saved Log ({history.length})
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => {
+                      const pinnedOnly = history.filter((h) => h.pinned);
+                      setHistory(pinnedOnly);
+                      saveHistory(pinnedOnly);
+                      setActiveBriefId(pinnedOnly[0]?.id ?? null);
                     }}
                   >
-                    Snap your TV, upload a clip, or just type/speak a GTA 6 question on the left.
-                    Vice Co-Pilot respects your Spoiler Shield and speaks the next move out loud.
-                  </p>
+                    Clear Unpinned
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  id="btn-preview-sample"
-                  className="btn btn-paper btn-sm"
-                  onClick={handleLoadSample}
-                >
-                  <Sparkles size={15} />
-                  <span>Preview Sample Mission Brief</span>
-                </button>
-              </div>
-            )}
-          </div>
-
-          <ViceToolkitCard platform={settings.platform} />
-
-          {history.length > 0 && (
-            <div className="card">
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                }}
-              >
-                <span
-                  className="field-label"
-                  style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
-                >
-                  <Clock size={13} />
-                  Saved Mission Log ({history.length})
-                </span>
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  onClick={() => {
-                    const pinnedOnly = history.filter((h) => h.pinned);
-                    setHistory(pinnedOnly);
-                    saveHistory(pinnedOnly);
-                    setActiveBriefId(pinnedOnly[0]?.id ?? null);
-                  }}
-                >
-                  Clear Unpinned
-                </button>
-              </div>
-              <div className="history-strip">
-                {[...history]
-                  .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)))
-                  .map((item) => (
-                    <div
-                      key={item.id}
-                      className={`history-row ${item.id === activeBriefId ? 'active' : ''}`}
-                      onClick={() => setActiveBriefId(item.id)}
-                      role="button"
-                      tabIndex={0}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') setActiveBriefId(item.id);
-                      }}
-                      style={{ cursor: 'pointer' }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: 1 }}>
-                        {item.thumbnailDataUrl && (
-                          <img
-                            src={item.thumbnailDataUrl}
-                            alt=""
-                            className="history-thumb"
-                          />
-                        )}
-                        <div style={{ minWidth: 0 }}>
-                          <div
-                            style={{
-                              fontWeight: 700,
-                              fontSize: '0.88rem',
-                              whiteSpace: 'nowrap',
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                            }}
-                          >
-                            {item.missionTitle}
-                          </div>
-                          <div
-                            style={{
-                              fontSize: '0.76rem',
-                              color: 'var(--ink-secondary)',
-                              whiteSpace: 'nowrap',
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                            }}
-                          >
-                            {item.userQuestion}
+                <div className="history-strip">
+                  {[...history]
+                    .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)))
+                    .map((item) => (
+                      <div
+                        key={item.id}
+                        className={`history-row ${item.id === activeBriefId ? 'active' : ''}`}
+                        onClick={() => setActiveBriefId(item.id)}
+                        role="button"
+                        tabIndex={0}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') setActiveBriefId(item.id);
+                        }}
+                        style={{ cursor: 'pointer' }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: 1 }}>
+                          {item.thumbnailDataUrl && (
+                            <img src={item.thumbnailDataUrl} alt="" className="history-thumb" />
+                          )}
+                          <div style={{ minWidth: 0 }}>
+                            <div
+                              style={{
+                                fontWeight: 700,
+                                fontSize: '0.86rem',
+                                whiteSpace: 'nowrap',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                              }}
+                            >
+                              {item.missionTitle}
+                            </div>
+                            <div
+                              style={{
+                                fontSize: '0.75rem',
+                                color: 'var(--ink-secondary)',
+                                whiteSpace: 'nowrap',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                              }}
+                            >
+                              {item.userQuestion}
+                            </div>
                           </div>
                         </div>
-                      </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-                        <span className="meta-pill">{item.platform}</span>
                         <button
                           type="button"
                           className="intel-mini-btn"
@@ -852,19 +864,43 @@ export function App() {
                             e.stopPropagation();
                             handleTogglePin(item.id);
                           }}
-                          title={item.pinned ? 'Unpin brief' : 'Pin brief'}
+                          title={item.pinned ? 'Unpin' : 'Pin'}
                           aria-label={item.pinned ? 'Unpin brief' : 'Pin brief'}
                         >
                           <Pin size={12} />
                         </button>
                       </div>
-                    </div>
-                  ))}
+                    ))}
+                </div>
               </div>
-            </div>
-          )}
-        </section>
-      </main>
+            )}
+          </section>
+        </main>
+      )}
+
+      {/* TAB 2: CHAPTERS & MISSABLES GUARDIAN */}
+      {activeTab === 'chapters' && (
+        <main className="tab-main">
+          <ChaptersView onAskCopilot={handleAskFromGuide} />
+        </main>
+      )}
+
+      {/* TAB 3: PS5 TROPHIES & PLATINUM ROADMAP */}
+      {activeTab === 'trophies' && (
+        <main className="tab-main">
+          <TrophiesView onAskCopilot={handleAskFromGuide} />
+        </main>
+      )}
+
+      {/* TAB 4: DAILY VICE DROP & SQUAD DARES / CONTROLS */}
+      {activeTab === 'daily' && (
+        <main className="tab-main">
+          <div className="single-column-wrap">
+            <LatestTipsBanner platform={settings.platform} />
+            <ViceToolkitCard platform={settings.platform} />
+          </div>
+        </main>
+      )}
 
       {settingsOpen && (
         <SettingsModal
